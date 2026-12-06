@@ -40,12 +40,12 @@ jobs:
           }
           app.whenReady().then(createWindow);
           app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
-          '@ | Out-File -Encoding utf8 electron-main.js
+          '@ | Out-File -Encoding utf8 electron-main.cjs
 
       - name: Упаковка в Windows EXE
         run: |
           npm install electron electron-builder --save-dev --legacy-peer-deps
-          node -e "const fs=require('fs'); const p=JSON.parse(fs.readFileSync('package.json')); p.main='electron-main.js'; p.version='2.0.0'; p.build={appId:'com.fishing3d.game',productName:'Fishing 3D',directories:{output:'release'},files:['dist/**/*','electron-main.js','icon.png'],win:{target:'portable',icon:'icon.png'}}; fs.writeFileSync('package.json', JSON.stringify(p,null,2));"
+          node -e "const fs=require('fs'); const p=JSON.parse(fs.readFileSync('package.json')); p.main='electron-main.cjs'; p.version='2.0.0'; p.build={appId:'com.fishing3d.game',productName:'Fishing 3D',directories:{output:'release'},files:['dist/**/*','electron-main.cjs','icon.png'],win:{target:'portable',icon:'icon.png'}}; fs.writeFileSync('package.json', JSON.stringify(p,null,2));"
           npx electron-builder --win portable
 
       - name: Сохранение готового EXE
@@ -53,3 +53,4 @@ jobs:
         with:
           name: Fishing-3D-Windows-EXE
           path: release/*.exe
+          
