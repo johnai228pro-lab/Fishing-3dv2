@@ -1,0 +1,50 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Скачивание кода
+        uses: actions/checkout@v4
+
+      - name: Установка Node.js и Java
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Удаление мусорных файлов A
+        run: find src -name "A" -type f -delete
+
+      - name: Установка пакетов и сборка игры
+        run: |
+          npm install --legacy-peer-deps
+          npm run build
+
+      - name: Упаковка в Android APK и генерация иконки
+        run: |
+          npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor/assets --legacy-peer-deps
+          echo '{"appId":"com.fishing3d.game","appName":"Рыбалка 3D","webDir":"dist"}' > capacitor.config.json
+          npx cap add android
+          mkdir -p assets
+          cp icon.png assets/icon.png
+          npx capacitor-assets generate --android
+          npx cap sync android
+          echo 'dependencies { implementation(platform("org.jetbrains.kotlin:kotlin-bom:1.8.22")) }' >> android/app/build.gradle
+          chmod +x android/gradlew
+          cd android && ./gradlew assembleDebug
+
+      - name: Сохранение готового APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fishing-3D-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          
