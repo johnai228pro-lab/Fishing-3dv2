@@ -1,0 +1,6 @@
+{
+  "name": "Рыбалка 3D — Real-Time Edition",
+  "description": "Реалистичный 3D-симулятор рыбалки с планарными RT-отражениями воды, живой природой, сменой сезонов и уютным магазином снастей.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

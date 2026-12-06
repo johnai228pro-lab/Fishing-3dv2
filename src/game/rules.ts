@@ -1,0 +1,819 @@
+import {
+  DEFAULT_SAVE,
+  FOODS,
+  HOUSE_ITEMS,
+  HOUSE_LEVELS,
+  LOCATIONS,
+  QUESTS,
+  ROD_CAP,
+  SEASON_MUL,
+  SPECIES,
+} from './data';
+import type {
+  CameraView,
+  ControlMode,
+  FoodId,
+  GfxQuality,
+  GraphicsPreset,
+  HouseItemId,
+  HouseState,
+  InteractablePrompt,
+  SaveState,
+} from './types';
+
+export interface WaveSurfaceSample {
+  height: number;
+  slopeX: number;
+  slopeZ: number;
+  pitch: number;
+  roll: number;
+}
+
+export function computeWaveSurface(
+  x: number,
+  z: number,
+  t: number,
+  wind: number
+): WaveSurfaceSample {
+  const amp = 0.045 + Math.max(0, wind) * 0.24;
+  const p1 = x * 0.25 + t * 1.35;
+  const p2 = z * 0.31 - t * 1.08;
+  const p3 = (x - z) * 0.36 + t * 2.05;
+
+  const height =
+    amp * (Math.sin(p1) * 0.52 + Math.cos(p2) * 0.44 + Math.sin(p3) * 0.24);
+  const slopeX = amp * (0.25 * 0.52 * Math.cos(p1) + 0.36 * 0.24 * Math.cos(p3));
+  const slopeZ = amp * (-0.31 * 0.44 * Math.sin(p2) - 0.36 * 0.24 * Math.cos(p3));
+
+  return {
+    height,
+    slopeX,
+    slopeZ,
+    pitch: Math.atan(slopeZ),
+    roll: -Math.atan(slopeX),
+  };
+}
+
+export function stepBuoyancy(
+  current: number,
+  vel: number,
+  target: number,
+  stiffness: number,
+  damping: number,
+  dt: number
+): { pos: number; vel: number } {
+  const stepDt = Math.min(0.05, Math.max(0.0001, dt));
+  const accel = (target - current) * stiffness - vel * damping;
+  const nextVel = vel + accel * stepDt;
+  const nextPos = current + nextVel * stepDt;
+  return { pos: nextPos, vel: nextVel };
+}
+
+export function computeRodCounterBonus(
+  rodLean: number,
+  fishPullDir: -1 | 0 | 1
+): number {
+  if (fishPullDir === 0) return 0;
+  // Leaning the rod opposite the fish's surge direction gives mechanical leverage
+  if (rodLean * fishPullDir < -0.05) {
+    return Math.min(1, Math.abs(rodLean));
+  }
+  return 0;
+}
+
+export interface FightStepInput {
+  dt: number;
+  tension: number;
+  fishStamina: number;
+  lineDist: number;
+  castDist: number;
+  fishWeight: number;
+  rodTier: number;
+  reelTier: number;
+  reeling: boolean;
+  pulling: boolean;
+  isJumping: boolean;
+  fishPullDir: -1 | 0 | 1;
+  rodLean: number;
+  tiredPenalty: number;
+  breakT: number;
+  slackT: number;
+}
+
+export interface FightStepOutput {
+  tension: number;
+  fishStamina: number;
+  lineDist: number;
+  breakT: number;
+  slackT: number;
+  counterBonus: number;
+  outcome: 'ongoing' | 'break' | 'slack' | 'landed';
+}
+
+export function stepFightPhysics(input: FightStepInput): FightStepOutput {
+  const dt = Math.min(0.05, Math.max(0.001, input.dt));
+  const cap = ROD_CAP[input.rodTier] ?? ROD_CAP[0];
+  const weightRatio = Math.min(1.25, input.fishWeight / Math.max(1, cap));
+  const counterBonus = computeRodCounterBonus(input.rodLean, input.fishPullDir);
+  const staminaScale = 0.45 + 0.55 * Math.max(0, Math.min(1, input.fishStamina));
+
+  const jumpTension = input.isJumping ? (input.reeling ? 0.46 : 0.14) : 0;
+  const pullTension = input.pulling ? (0.18 + 0.36 * weightRatio) * staminaScale : 0;
+  const reelTension = input.reeling ? (input.isJumping ? 0.52 : 0.42) : 0.04;
+  const counterRelief = counterBonus * 0.22;
+
+  const targetTension = Math.max(
+    0.02,
+    reelTension + pullTension + jumpTension - counterRelief
+  );
+  const tension =
+    input.tension + (targetTension - input.tension) * Math.min(1, dt * 5.2);
+
+  let fishStamina = input.fishStamina;
+  if (tension >= 0.28 && tension <= 0.84) {
+    const drainRate = 0.085 + counterBonus * 0.09 + (input.reeling ? 0.05 : 0);
+    fishStamina = Math.max(0, fishStamina - drainRate * dt);
+  } else if (tension < 0.14) {
+    fishStamina = Math.min(1, fishStamina + 0.03 * dt);
+  }
+
+  let lineDist = input.lineDist;
+  const fatigueBoost = 1 + (1 - fishStamina) * 0.65;
+  if (input.reeling && !input.isJumping) {
+    const pullResist = input.pulling ? 0.42 : 1;
+    lineDist -=
+      3.5 *
+      (1 + input.reelTier * 0.32) *
+      input.tiredPenalty *
+      fatigueBoost *
+      pullResist *
+      (1 + counterBonus * 0.35) *
+      dt;
+  } else if (input.pulling) {
+    lineDist += dt * (0.7 + weightRatio * 1.15) * staminaScale * (1 - counterBonus * 0.45);
+  }
+  lineDist = Math.min(lineDist, input.castDist + 4);
+
+  let breakT = input.breakT;
+  if (tension > 0.96) {
+    breakT += dt;
+  } else {
+    breakT = Math.max(0, breakT - dt * 1.4);
+  }
+
+  let slackT = input.slackT;
+  if (tension < 0.08) {
+    slackT += dt;
+  } else {
+    slackT = 0;
+  }
+
+  let outcome: FightStepOutput['outcome'] = 'ongoing';
+  if (breakT > 0.45) {
+    outcome = 'break';
+  } else if (slackT > 2.2) {
+    outcome = 'slack';
+  } else if (lineDist <= 2.5 || (fishStamina <= 0.01 && lineDist <= 4.2)) {
+    outcome = 'landed';
+  }
+
+  return {
+    tension,
+    fishStamina,
+    lineDist,
+    breakT,
+    slackT,
+    counterBonus,
+    outcome,
+  };
+}
+
+export interface QualityProfile {
+  textureSize: 256 | 512 | 1024 | 2048;
+  shadowMapSize: 1024 | 2048 | 4096 | 8192;
+  pixelRatioCap: number;
+  waterDetail: number;
+  reflectionMaxRes: number;
+  reflectionScale: number;
+  bloomAllowed: boolean;
+  bloomStrength: number;
+  bloomThreshold: number;
+  bloomRadius: number;
+  exposure: number;
+  godRaysAllowed: boolean;
+  vignetteOpacity: number;
+  aaEnabled: boolean;
+  label: string;
+}
+
+export function getQualityProfile(quality: GfxQuality, ptEnabled = false): QualityProfile {
+  if (quality === 'low') {
+    return {
+      textureSize: 256,
+      shadowMapSize: 1024,
+      pixelRatioCap: 1.0,
+      waterDetail: 0.35,
+      reflectionMaxRes: 512,
+      reflectionScale: 0.5,
+      bloomAllowed: false,
+      bloomStrength: 0,
+      bloomThreshold: 1.05,
+      bloomRadius: 0.3,
+      exposure: 0.94,
+      godRaysAllowed: false,
+      vignetteOpacity: 0,
+      aaEnabled: false,
+      label: 'Низкая (256px · макс. FPS)',
+    };
+  }
+  if (quality === 'max') {
+    return {
+      textureSize: 2048,
+      shadowMapSize: 4096,
+      pixelRatioCap: 2.5,
+      waterDetail: 1.0,
+      reflectionMaxRes: 2048,
+      reflectionScale: 1.0,
+      bloomAllowed: true,
+      bloomStrength: ptEnabled ? 0.15 : 0.12,
+      bloomThreshold: 1.45,
+      bloomRadius: 0.32,
+      exposure: ptEnabled ? 1.02 : 0.98,
+      godRaysAllowed: true,
+      vignetteOpacity: 0.34,
+      aaEnabled: true,
+      label: 'Максимум (2048px PBR · 4096 тени · только мощные ПК)',
+    };
+  }
+  if (quality === 'ultra') {
+    return {
+      textureSize: 1024,
+      shadowMapSize: ptEnabled ? 4096 : 2048,
+      pixelRatioCap: 2.0,
+      waterDetail: 1.0,
+      reflectionMaxRes: 1536,
+      reflectionScale: 1.0,
+      bloomAllowed: true,
+      bloomStrength: ptEnabled ? 0.15 : 0.12,
+      bloomThreshold: 1.45,
+      bloomRadius: 0.32,
+      exposure: ptEnabled ? 1.02 : 0.98,
+      godRaysAllowed: true,
+      vignetteOpacity: 0.34,
+      aaEnabled: true,
+      label: 'Ультра (1024px PBR · 1536px RT)',
+    };
+  }
+  return {
+    textureSize: 512,
+    shadowMapSize: 2048,
+    pixelRatioCap: 1.5,
+    waterDetail: 0.72,
+    reflectionMaxRes: 1024,
+    reflectionScale: 0.85,
+    bloomAllowed: true,
+    bloomStrength: ptEnabled ? 0.11 : 0.09,
+    bloomThreshold: 1.55,
+    bloomRadius: 0.28,
+    exposure: ptEnabled ? 0.99 : 0.96,
+    godRaysAllowed: true,
+    vignetteOpacity: 0.28,
+    aaEnabled: true,
+    label: 'Средняя (512px PBR · 2048px тени)',
+  };
+}
+
+export function computeRainbowVisibility(
+  sunHeight: number,
+  weatherIdx: number,
+  postRainTimer: number
+): number {
+  if (weatherIdx >= 2 || sunHeight <= 0.1 || postRainTimer <= 0) return 0;
+  const sunFade = Math.min(1, (sunHeight - 0.1) / 0.35);
+  const rainFade = Math.min(1, postRainTimer / 8);
+  return Math.max(0, Math.min(0.68, sunFade * rainFade * 0.68));
+}
+
+export function computeWindSwayAngle(t: number, wind: number, phase = 0): number {
+  const amp = 0.025 + Math.min(1.4, Math.max(0, wind)) * 0.11;
+  return (Math.sin(t * 2.1 + phase) + Math.sin(t * 4.3 + phase * 1.7) * 0.25) * amp;
+}
+
+export function nextGraphicsPreset(current: GraphicsPreset): GraphicsPreset {
+  if (current === 'rt') return 'pt';
+  if (current === 'pt') return 'off';
+  return 'rt';
+}
+
+export function getLevel(xp: number): number {
+  return Math.floor(Math.sqrt(Math.max(0, xp) / 40)) + 1;
+}
+
+export function getComboMultiplier(streak: number): number {
+  return 1 + Math.min(Math.max(0, streak), 8) * 0.1;
+}
+
+export function computeCastDistance(power: number, rodTier: number): number {
+  const clampedPower = Math.max(0, Math.min(1, power));
+  return 6 + clampedPower * (22 + Math.max(0, rodTier) * 8);
+}
+
+export function computeWindDrift(
+  dist: number,
+  windDir: number,
+  windStrength: number
+): number {
+  return windDir * windStrength * dist * 0.12;
+}
+
+export function computeFishWeights(params: {
+  locIdx: number;
+  seasonIdx: number;
+  rodTier: number;
+  dist: number;
+  hour: number;
+  weatherIdx: number;
+  chumBoost: number;
+  inHotspot: boolean;
+}): number[] {
+  const loc = LOCATIONS[params.locIdx] ?? LOCATIONS[0];
+  const depth = Math.min(
+    1,
+    Math.max(0, (params.dist - 6) / (22 + params.rodTier * 8))
+  );
+  const seasonMul = SEASON_MUL[params.seasonIdx] ?? SEASON_MUL[1];
+
+  return SPECIES.map((sp) => {
+    if (params.rodTier < sp.min) return 0;
+    if (Boolean(sp.loc) !== Boolean(loc.sea)) return 0;
+    let weight =
+      sp.act(params.hour) *
+      (depth >= sp.dep[0] && depth <= sp.dep[1] ? 1 : 0.2) *
+      (params.weatherIdx >= 2 ? 1.3 : 1) *
+      (loc.mul[sp.n] ?? 1) *
+      (seasonMul[sp.n] ?? 1);
+    if ((params.chumBoost > 0 || params.inHotspot) && sp.rar >= 2) {
+      weight *= 1.6;
+    }
+    return weight;
+  });
+}
+
+export function pickSpeciesIndex(
+  weights: number[],
+  randomValue = Math.random()
+): number {
+  const total = weights.reduce((sum, w) => sum + w, 0);
+  if (total <= 0) return 0;
+  let cursor = Math.min(0.999999, Math.max(0, randomValue)) * total;
+  for (let i = 0; i < weights.length; i++) {
+    cursor -= weights[i];
+    if (cursor <= 0) return i;
+  }
+  return 0;
+}
+
+export function computeSellPrice(params: {
+  speciesIdx: number;
+  weight: number;
+  locIdx: number;
+  level: number;
+  streak: number;
+}): number {
+  const sp = SPECIES[params.speciesIdx] ?? SPECIES[0];
+  const loc = LOCATIONS[params.locIdx] ?? LOCATIONS[0];
+  const comboMul = getComboMultiplier(params.streak);
+  return Math.round(
+    params.weight * sp.p * loc.p * (1 + 0.03 * params.level) * comboMul
+  );
+}
+
+export function computeReleaseXp(weight: number, streak: number): number {
+  const comboMul = getComboMultiplier(streak);
+  return Math.round((15 + weight * 8) * comboMul);
+}
+
+export function applyNeedDecay(
+  state: Pick<SaveState, 'hunger' | 'thirst' | 'energy'>,
+  seasonIdx: number,
+  nearCampfire = false
+): { hunger: number; thirst: number; energy: number } {
+  const thirstMul = seasonIdx === 1 ? 1.32 : 1;
+  const hungerMul = seasonIdx === 3 ? 1.32 : 1;
+  const energyDelta = nearCampfire ? 0.12 : -0.4;
+  return {
+    hunger: Math.max(0, state.hunger - 0.45 * hungerMul),
+    thirst: Math.max(0, state.thirst - 0.58 * thirstMul),
+    energy: Math.min(100, Math.max(0, state.energy + energyDelta)),
+  };
+}
+
+export function consumeFoodItem(
+  state: SaveState,
+  foodId: FoodId
+): { next: SaveState; consumed: boolean } {
+  const item = FOODS[foodId];
+  const currentCount = state.inv[foodId] || 0;
+  if (!item || item.isChum || currentCount <= 0) {
+    return { next: state, consumed: false };
+  }
+  return {
+    consumed: true,
+    next: {
+      ...state,
+      inv: {
+        ...state.inv,
+        [foodId]: currentCount - 1,
+      },
+      hunger: Math.min(100, Math.max(0, state.hunger + item.h)),
+      thirst: Math.min(100, Math.max(0, state.thirst + item.t)),
+      energy: Math.min(100, Math.max(0, state.energy + item.e)),
+    },
+  };
+}
+
+export function applyCatchToQuest(
+  state: Pick<SaveState, 'questIdx' | 'questProg' | 'money' | 'xp'>,
+  speciesIdx: number,
+  weight: number
+): {
+  questIdx: number;
+  questProg: number;
+  money: number;
+  xp: number;
+  completedReward: number | null;
+} {
+  const quest = QUESTS[state.questIdx % QUESTS.length];
+  const sp = SPECIES[speciesIdx] ?? SPECIES[0];
+  const nextProg = state.questProg + quest.check(sp, weight);
+  if (nextProg >= quest.need) {
+    return {
+      questIdx: state.questIdx + 1,
+      questProg: 0,
+      money: state.money + quest.rew,
+      xp: state.xp + 45,
+      completedReward: quest.rew,
+    };
+  }
+  return {
+    questIdx: state.questIdx,
+    questProg: nextProg,
+    money: state.money,
+    xp: state.xp,
+    completedReward: null,
+  };
+}
+
+export function stepShoreNoise(current: number, dt: number): number {
+  return Math.max(0, Math.min(1, current - dt * 0.085));
+}
+
+export function addShoreNoise(current: number, spike: number): number {
+  return Math.max(0, Math.min(1, current + spike));
+}
+
+export function shouldSpookFish(noiseAfterSpike: number, biteRemaining: number): boolean {
+  return noiseAfterSpike >= 0.78 || (noiseAfterSpike >= 0.58 && biteRemaining < 2.4);
+}
+
+export function computeHouseBonuses(house: HouseState): {
+  xpMultiplier: number;
+  energyDecayMul: number;
+  biteSpeedBoost: number;
+} {
+  const levelDef = HOUSE_LEVELS[house.level] ?? HOUSE_LEVELS[0];
+  const tvReduction = (house.items.tv || 0) * 0.1;
+  const energyDecayMul = Math.max(0.45, 1 - levelDef.energySaveBonus - tvReduction);
+  const xpMultiplier = 1 + (house.items.trophyWall || 0) * 0.15;
+  const biteSpeedBoost = house.pcForecastBoost > 0 ? 1.28 : 1;
+  return { xpMultiplier, energyDecayMul, biteSpeedBoost };
+}
+
+export function upgradeHouseShell(state: SaveState): {
+  next: SaveState;
+  upgraded: boolean;
+  reason?: string;
+} {
+  const nextLv = state.house.level + 1;
+  const def = HOUSE_LEVELS[nextLv];
+  if (!def) {
+    return { next: state, upgraded: false, reason: 'Максимальный уровень дома!' };
+  }
+  if (state.money < def.cost) {
+    return { next: state, upgraded: false, reason: 'Не хватает рублей!' };
+  }
+  return {
+    upgraded: true,
+    next: {
+      ...state,
+      money: state.money - def.cost,
+      house: {
+        ...state.house,
+        level: nextLv,
+      },
+    },
+  };
+}
+
+export function buyHouseFurniture(
+  state: SaveState,
+  itemId: HouseItemId
+): {
+  next: SaveState;
+  bought: boolean;
+  tierName?: string;
+  reason?: string;
+} {
+  const def = HOUSE_ITEMS.find((x) => x.id === itemId);
+  if (!def) return { next: state, bought: false, reason: 'Предмет не найден' };
+  const currentTier = state.house.items[itemId] || 0;
+  if (currentTier >= def.costs.length) {
+    return { next: state, bought: false, reason: 'Уже максимальный уровень!' };
+  }
+  const cost = def.costs[currentTier];
+  if (state.money < cost) {
+    return { next: state, bought: false, reason: 'Не хватает рублей!' };
+  }
+  return {
+    bought: true,
+    tierName: def.tierNames[currentTier],
+    next: {
+      ...state,
+      money: state.money - cost,
+      house: {
+        ...state.house,
+        items: {
+          ...state.house.items,
+          [itemId]: currentTier + 1,
+        },
+      },
+    },
+  };
+}
+
+export function resolveControlScheme(
+  mode: ControlMode,
+  viewportWidth: number,
+  hasTouch: boolean
+): 'mobile' | 'pc' {
+  if (mode === 'mobile') return 'mobile';
+  if (mode === 'pc') return 'pc';
+  return viewportWidth < 860 || (hasTouch && viewportWidth < 1100) ? 'mobile' : 'pc';
+}
+
+function pushOutOfRect(
+  x: number,
+  z: number,
+  minX: number,
+  maxX: number,
+  minZ: number,
+  maxZ: number
+): { x: number; z: number } {
+  if (x <= minX || x >= maxX || z <= minZ || z >= maxZ) {
+    return { x, z };
+  }
+  const dLeft = x - minX;
+  const dRight = maxX - x;
+  const dTop = z - minZ;
+  const dBot = maxZ - z;
+  const m = Math.min(dLeft, dRight, dTop, dBot);
+  if (m === dLeft) return { x: minX, z };
+  if (m === dRight) return { x: maxX, z };
+  if (m === dTop) return { x, z: minZ };
+  return { x, z: maxZ };
+}
+
+export function outdoorGroundHeight(x: number, z: number): number {
+  if (z < 7.25 && Math.abs(x) <= 2.15) return 0.82;
+  if (z < 8.4 && Math.abs(x) <= 2.35) {
+    const t = Math.max(0, Math.min(1, (z - 7.25) / 1.15));
+    return 0.82 * (1 - t) + 0.44 * t;
+  }
+  return 0.44 + Math.max(0, (z - 8.4) * 0.018);
+}
+
+export function clampOutdoorPosition(
+  x: number,
+  z: number
+): { x: number; z: number; onPier: boolean } {
+  if (z < 7.2) {
+    return {
+      x: Math.max(-1.72, Math.min(1.72, x)),
+      z: Math.max(-2.75, z),
+      onPier: true,
+    };
+  }
+  let cx = Math.max(-14.2, Math.min(14.2, x));
+  let cz = Math.max(7.2, Math.min(15.6, z));
+
+  // Keep shore clear of Shop kiosk (-6.8, 9.5) and Cabin (-12.0, 12.8) and Tent (10.2, 11.4)
+  ({ x: cx, z: cz } = pushOutOfRect(cx, cz, -8.5, -5.0, 7.6, 11.1));
+  ({ x: cx, z: cz } = pushOutOfRect(cx, cz, -14.5, -9.8, 10.6, 15.8));
+  ({ x: cx, z: cz } = pushOutOfRect(cx, cz, 8.7, 12.6, 9.8, 13.6));
+
+  return {
+    x: cx,
+    z: cz,
+    onPier: cz <= 8.25,
+  };
+}
+
+export function clampHousePosition(x: number, z: number): { x: number; z: number } {
+  let cx = Math.max(-5.85, Math.min(5.85, x));
+  let cz = Math.max(-4.55, Math.min(4.85, z));
+  // Match exact houseScene.ts furniture footprints:
+  // Bed (-3.75, -2.5), PC desk (3.2, -4.15), Kitchen (-4.35, -0.15), Sofa/TV (4.15, -1.4)
+  ({ x: cx, z: cz } = pushOutOfRect(cx, cz, -5.2, -2.55, -3.9, -1.2));
+  ({ x: cx, z: cz } = pushOutOfRect(cx, cz, 1.9, 4.7, -5.0, -3.15));
+  ({ x: cx, z: cz } = pushOutOfRect(cx, cz, -5.3, -3.35, -1.25, 1.05));
+  ({ x: cx, z: cz } = pushOutOfRect(cx, cz, 2.9, 5.3, -2.55, -0.15));
+  return { x: cx, z: cz };
+}
+
+export function findNearestInteractable(
+  inHouse: boolean,
+  relX: number,
+  relZ: number,
+  houseItems: HouseState['items']
+): InteractablePrompt | null {
+  if (inHouse) {
+    const candidates: Array<{
+      id: InteractablePrompt['id'];
+      x: number;
+      z: number;
+      r: number;
+      title: string;
+      subtitle: string;
+    }> = [
+      {
+        id: 'house_exit',
+        x: 0,
+        z: 5.05,
+        r: 1.45,
+        title: 'Выйти на берег',
+        subtitle: 'Вернуться к озеру и причалу',
+      },
+      {
+        id: 'house_pc',
+        x: 2.8,
+        z: -2.6,
+        r: 2.45,
+        title: houseItems.pc > 0 ? 'Компьютер рыбака' : 'Место под ПК',
+        subtitle:
+          houseItems.pc > 0
+            ? 'Проверить прогноз клёва и загрузить улов'
+            : 'Купить компьютер в меню дома',
+      },
+      {
+        id: 'house_bed',
+        x: -2.3,
+        z: -2.2,
+        r: 2.4,
+        title: houseItems.bed > 0 ? 'Кровать — поспать' : 'Угол для сна',
+        subtitle:
+          houseItems.bed > 0
+            ? 'Восстановить 100% бодрости до утра'
+            : 'Установить кровать в меню дома',
+      },
+      {
+        id: 'house_kitchen',
+        x: -2.9,
+        z: 0.25,
+        r: 2.3,
+        title: houseItems.kitchen > 0 ? 'Кухня — приготовить еду' : 'Кухонный угол',
+        subtitle:
+          houseItems.kitchen > 0
+            ? 'Горячий ужин и кофе (+45 сытость/жажда)'
+            : 'Установить плиту в меню дома',
+      },
+      {
+        id: 'house_tv',
+        x: 2.55,
+        z: -0.95,
+        r: 2.3,
+        title: 'Обустроить интерьер',
+        subtitle: 'Открыть улучшения дома и мебели',
+      },
+    ];
+    let best: InteractablePrompt | null = null;
+    let bestDist = Infinity;
+    for (const c of candidates) {
+      const d = Math.hypot(relX - c.x, relZ - c.z);
+      if (d <= c.r && d < bestDist) {
+        bestDist = d;
+        best = { id: c.id, title: c.title, subtitle: c.subtitle, keyHint: 'E' };
+      }
+    }
+    return best;
+  }
+
+  const outdoorCandidates: Array<{
+    id: InteractablePrompt['id'];
+    x: number;
+    z: number;
+    r: number;
+    title: string;
+    subtitle: string;
+  }> = [
+    {
+      id: 'shop',
+      x: -6.4,
+      z: 11.4,
+      r: 2.8,
+      title: 'Лавка Капитана Артура',
+      subtitle: 'Снасти, прикормка, еда и лицензии',
+    },
+    {
+      id: 'house',
+      x: -9.5,
+      z: 12.6,
+      r: 2.9,
+      title: 'Войти в дом рыбака',
+      subtitle: 'Прогуляться внутри, ПК, кровать и кухня',
+    },
+    {
+      id: 'tent',
+      x: 8.6,
+      z: 11.4,
+      r: 2.8,
+      title: 'Палатка и костёр',
+      subtitle: 'Отдохнуть, поспать или перемотать время',
+    },
+  ];
+  let best: InteractablePrompt | null = null;
+  let bestDist = Infinity;
+  for (const c of outdoorCandidates) {
+    const d = Math.hypot(relX - c.x, relZ - c.z);
+    if (d <= c.r && d < bestDist) {
+      bestDist = d;
+      best = { id: c.id, title: c.title, subtitle: c.subtitle, keyHint: 'E' };
+    }
+  }
+  return best;
+}
+
+export function loadSaveState(): SaveState {
+  try {
+    const raw = localStorage.getItem('fish3d_rt');
+    if (!raw) return structuredClone(DEFAULT_SAVE);
+    const parsed = JSON.parse(raw) as Partial<SaveState>;
+    const validGfx: GraphicsPreset =
+      parsed.gfxMode === 'off' || parsed.gfxMode === 'rt' || parsed.gfxMode === 'pt'
+        ? parsed.gfxMode
+        : parsed.rt === false
+        ? 'off'
+        : 'rt';
+    const rawQuality = parsed.gfxQuality as string | undefined;
+    const validQuality: GfxQuality =
+      rawQuality === 'low' || rawQuality === 'medium' || rawQuality === 'ultra' || rawQuality === 'max'
+        ? rawQuality
+        : 'medium';
+    const validControl: ControlMode =
+      parsed.controlMode === 'auto' ||
+      parsed.controlMode === 'mobile' ||
+      parsed.controlMode === 'pc'
+        ? parsed.controlMode
+        : 'auto';
+    const validCamera: CameraView =
+      parsed.cameraView === 'first' || parsed.cameraView === 'third'
+        ? parsed.cameraView
+        : 'first';
+    const parsedHouse = parsed.house as Partial<HouseState> | undefined;
+    return {
+      ...DEFAULT_SAVE,
+      ...parsed,
+      gfxMode: validGfx,
+      gfxQuality: validQuality,
+      controlMode: validControl,
+      cameraView: validCamera,
+      godRays: typeof parsed.godRays === 'boolean' ? parsed.godRays : true,
+      bloom: typeof parsed.bloom === 'boolean' ? parsed.bloom : true,
+      silentMode: typeof parsed.silentMode === 'boolean' ? parsed.silentMode : false,
+      rt: validGfx !== 'off',
+      inv: {
+        ...DEFAULT_SAVE.inv,
+        ...(parsed.inv ?? {}),
+      },
+      house: {
+        level: typeof parsedHouse?.level === 'number' ? Math.max(0, Math.min(3, parsedHouse.level)) : 0,
+        pcForecastBoost: typeof parsedHouse?.pcForecastBoost === 'number' ? Math.max(0, parsedHouse.pcForecastBoost) : 0,
+        items: {
+          ...DEFAULT_SAVE.house.items,
+          ...(parsedHouse?.items ?? {}),
+        },
+      },
+      caught: parsed.caught ?? {},
+      lic: Array.isArray(parsed.lic) && parsed.lic.length ? parsed.lic : [0],
+    };
+  } catch {
+    return structuredClone(DEFAULT_SAVE);
+  }
+}
+
+export function persistSaveState(state: SaveState): void {
+  try {
+    localStorage.setItem('fish3d_rt', JSON.stringify(state));
+  } catch {
+    // ignore storage quota failures
+  }
+}

@@ -1,0 +1,110 @@
+@import "tailwindcss";
+
+:root {
+  --hud-bg: rgba(9, 18, 28, 0.82);
+  --hud-border: rgba(255, 255, 255, 0.14);
+  --accent: #4ce0ff;
+  --gold: #ffd859;
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  background: #06101a;
+  overflow: hidden;
+  font-family: 'Manrope', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  color: #f4f8fb;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.font-display {
+  font-family: 'Outfit', 'Manrope', sans-serif;
+}
+
+.tabular-nums {
+  font-family: 'JetBrains Mono', 'Manrope', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes buzz {
+  from {
+    transform: translate(-3px, -2px) rotate(-4deg);
+  }
+  to {
+    transform: translate(3px, 2px) rotate(4deg);
+  }
+}
+
+.animate-buzz {
+  animation: buzz 0.16s infinite alternate;
+}
+
+@keyframes slideDown {
+  from {
+    transform: translateY(-16px);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+.animate-slide-down {
+  animation: slideDown 0.24s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.lens-drop {
+  position: absolute;
+  border-radius: 50%;
+  background: radial-gradient(circle at 30% 30%, rgba(255, 255, 255, 0.45), rgba(160, 220, 255, 0.12) 60%, rgba(255, 255, 255, 0.25));
+  box-shadow: inset 0 -2px 4px rgba(0, 0, 0, 0.28);
+}
+
+button:focus-visible {
+  outline: 2px solid #4ce0ff;
+  outline-offset: 2px;
+}
+
+@keyframes waveSlide {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-40px);
+  }
+}
+
+@keyframes bobberFloat {
+  0%,
+  100% {
+    transform: translateY(-2px) rotate(-3deg);
+  }
+  50% {
+    transform: translateY(3px) rotate(3deg);
+  }
+}
+
+.animate-wave-slow {
+  animation: waveSlide 2.6s linear infinite;
+}
+
+.animate-wave-fast {
+  animation: waveSlide 1.7s linear infinite reverse;
+}
+
+.animate-bobber {
+  transform-origin: 60px 60px;
+  animation: bobberFloat 1.5s ease-in-out infinite;
+}
+
