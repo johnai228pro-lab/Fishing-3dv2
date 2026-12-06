@@ -13,6 +13,8 @@ export interface PbrTextureSet {
   map: THREE.CanvasTexture;
   bumpMap: THREE.CanvasTexture;
   roughnessMap: THREE.CanvasTexture;
+  /** optional tangent-space normal map (generated from the bump map where useful) */
+  normalMap?: THREE.CanvasTexture;
 }
 
 function createCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
@@ -1018,6 +1020,11 @@ interface PhLoaded {
 
 const phRolePromises = new Map<string, Promise<PhLoaded | null>>();
 
+/** A remote texture that takes longer than this is abandoned and the local/procedural texture stays (fast APK start). */
+const PH_NET_TIMEOUT_MS = 1500;
+/** Set after the first CDN timeout/failure: the rest of the session skips the network and uses local maps only. */
+let phCdnDown = false;
+
 async function fetchImageBlob(url: string): Promise<Blob> {
   let cache: Cache | null = null;
   if (typeof caches !== 'undefined') {
@@ -1029,9 +1036,20 @@ async function fetchImageBlob(url: string): Promise<Blob> {
       cache = null;
     }
   }
-  const res = await fetch(url, { mode: 'cors' });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const blob = await res.blob();
+  const remote = /^https?:\/\//i.test(url);
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = remote && ctrl ? setTimeout(() => ctrl.abort(), PH_NET_TIMEOUT_MS) : 0;
+  let blob: Blob;
+  try {
+    const res = await fetch(url, { mode: 'cors', signal: ctrl?.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    blob = await res.blob();
+  } catch (e) {
+    if (remote) phCdnDown = true; // timeout / offline → stop waiting on the network for every other map
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   // A dev server may answer unknown paths with index.html (200) — treat that as a miss.
   if (!blob.type.startsWith('image/')) throw new Error('not an image');
   if (cache) void cache.put(url, new Response(blob, { headers: { 'Content-Type': blob.type } })).catch(() => {});
@@ -1040,7 +1058,8 @@ async function fetchImageBlob(url: string): Promise<Blob> {
 
 async function fetchPhTexture(slug: string, kind: 'diff' | 'nor_gl' | 'rough', tier: PhTier, srgb: boolean): Promise<THREE.Texture> {
   const file = `${slug}_${kind}_${tier}.jpg`;
-  const urls = [`${PH_LOCAL}/${slug}/${file}`, `${PH_CDN}/${tier}/${slug}/${file}`];
+  const urls = [`${PH_LOCAL}/${slug}/${file}`];
+  if (!phCdnDown) urls.push(`${PH_CDN}/${tier}/${slug}/${file}`);
   let lastErr: unknown = null;
   for (const url of urls) {
     try {
@@ -1200,12 +1219,18 @@ export function makeSkinTextures(maxAniso = 4, size = 256): SkinTextureSet {
 
   // Subtle rosy blush gradients at both UV front/back centers (covers SphereGeometry +Z and -Z faces)
   for (const cx of [s * 0.25, s * 0.75]) {
-    // Nose & forehead T-zone lower roughness (~0.35 -> 90/255)
-    const tGrad = rctx.createRadialGradient(cx, s * 0.44, s * 0.02, cx, s * 0.42, s * 0.22);
-    tGrad.addColorStop(0, 'rgb(89,89,89)');
-    tGrad.addColorStop(0.55, 'rgb(122,122,122)');
-    tGrad.addColorStop(1, 'rgba(191,191,191,0)');
-    rctx.fillStyle = tGrad;
+    // Forehead & nose bridge: light sebum sheen, roughness 0.35 (89/255). Cheeks keep the matte 0.75 base (191/255).
+    const foreGrad = rctx.createRadialGradient(cx, s * 0.34, s * 0.01, cx, s * 0.34, s * 0.13);
+    foreGrad.addColorStop(0, 'rgb(89,89,89)');
+    foreGrad.addColorStop(0.6, 'rgba(112,112,112,0.7)');
+    foreGrad.addColorStop(1, 'rgba(191,191,191,0)');
+    rctx.fillStyle = foreGrad;
+    rctx.fillRect(0, 0, s, s);
+    const noseGrad = rctx.createRadialGradient(cx, s * 0.5, s * 0.005, cx, s * 0.5, s * 0.07);
+    noseGrad.addColorStop(0, 'rgb(89,89,89)');
+    noseGrad.addColorStop(0.65, 'rgba(110,110,110,0.7)');
+    noseGrad.addColorStop(1, 'rgba(191,191,191,0)');
+    rctx.fillStyle = noseGrad;
     rctx.fillRect(0, 0, s, s);
 
     // Subtle warm cheek hemoglobin tint
@@ -1234,10 +1259,30 @@ export function makeSkinTextures(maxAniso = 4, size = 256): SkinTextureSet {
     rctx.fillRect(px, py, 1.8, 1.8);
   }
 
+  // Fine pore grid (dense 1px pits) + soft skin-line creases: breaks the smooth "clay" micro-relief
+  const finePores = Math.round(s * s * 0.012);
+  for (let i = 0; i < finePores; i++) {
+    const px = (i * 7919 + (i % 31) * 53) % s;
+    const py = (i * 6089 + (i % 37) * 41) % s;
+    bctx.fillStyle = 'rgba(88,88,88,0.42)';
+    bctx.fillRect(px, py, 1, 1);
+    rctx.fillStyle = 'rgba(214,214,214,0.25)';
+    rctx.fillRect(px, py, 1, 1);
+  }
+  bctx.lineWidth = 1;
+  for (let i = 0; i < Math.round(s / 6); i++) {
+    const y0 = (i * 41) % s;
+    bctx.strokeStyle = 'rgba(100,100,100,0.18)';
+    bctx.beginPath();
+    bctx.moveTo(0, y0);
+    bctx.bezierCurveTo(s * 0.3, y0 + 3, s * 0.6, y0 - 3, s, y0 + 1);
+    bctx.stroke();
+  }
+
   const map = finalizeTexture(c, true, 1, 1, maxAniso);
   const bumpMap = finalizeTexture(bc, false, 1, 1, maxAniso);
   const roughnessMap = finalizeTexture(rc, false, 1, 1, maxAniso);
-  const normalMap = bumpToNormalTexture(bumpMap, 1.45) ?? bumpMap;
+  const normalMap = bumpToNormalTexture(bumpMap, 1.7) ?? bumpMap;
 
   return { map, bumpMap, normalMap, roughnessMap };
 }
@@ -1248,20 +1293,23 @@ export function makeSkinTextures(maxAniso = 4, size = 256): SkinTextureSet {
  */
 export function applySkinSSS<T extends THREE.MeshPhysicalMaterial>(
   mat: T,
-  tintHex = 0xd64830,
-  strength = 0.36
+  tintHex: THREE.ColorRepresentation = 0xd64830,
+  strength = 0.36,
+  thickness = 0.5
 ): T {
   const sssTint = new THREE.Color(tintHex);
-  const key = `skin-sss-${tintHex}-${strength.toFixed(2)}`;
+  const key = `skin-sss-${sssTint.getHexString()}-${strength.toFixed(2)}-${thickness.toFixed(2)}`;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uSssTint = { value: sssTint };
     shader.uniforms.uSssStrength = { value: strength };
+    shader.uniforms.uSssThickness = { value: thickness };
     shader.fragmentShader = shader.fragmentShader
       .replace(
         '#include <common>',
         `#include <common>
         uniform vec3 uSssTint;
-        uniform float uSssStrength;`
+        uniform float uSssStrength;
+        uniform float uSssThickness;`
       )
       .replace(
         'vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;',
@@ -1269,13 +1317,76 @@ export function applySkinSSS<T extends THREE.MeshPhysicalMaterial>(
         float sssIndLum = dot(reflectedLight.indirectDiffuse, vec3(0.299, 0.587, 0.114));
         float sssTerminator = smoothstep(0.0, 0.28, sssDiffLum) * (1.0 - smoothstep(0.18, 0.72, sssDiffLum));
         float sssRim = pow(1.0 - saturate(dot(geometryNormal, geometryViewDir)), 2.4);
-        vec3 sssGlow = diffuseColor.rgb * uSssTint * uSssStrength * (sssTerminator * 0.85 + sssRim * (0.28 + sssIndLum * 0.7));
+        vec3 sssGlow = diffuseColor.rgb * uSssTint * uSssStrength * (0.55 + uSssThickness) * (sssTerminator * 0.85 + sssRim * (0.28 + sssIndLum * 0.7));
         vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse + sssGlow;`
       );
   };
   mat.customProgramCacheKey = () => key;
   mat.needsUpdate = true;
   return mat;
+}
+
+export interface SkinMaterialOptions {
+  color: THREE.ColorRepresentation;
+  maps: SkinTextureSet;
+  normalScale?: number;
+}
+
+/**
+ * Realistic character skin: MeshPhysicalMaterial with fake subsurface scattering (thickness 0.5, reddish
+ * attenuation colour #d9534f), non-uniform roughness (forehead/nose 0.35, cheeks 0.75 — baked in the map)
+ * and pore micro-relief. `transmission` is deliberately 0: real transmission adds a full extra scene
+ * pass, far too expensive for Android WebView — the SSS look is produced by applySkinSSS instead.
+ */
+export function makeSkinMaterial(o: SkinMaterialOptions): THREE.MeshPhysicalMaterial {
+  const ns = o.normalScale ?? 0.5;
+  const mat = new THREE.MeshPhysicalMaterial({
+    color: o.color,
+    map: o.maps.map,
+    normalMap: o.maps.normalMap,
+    normalScale: new THREE.Vector2(ns, ns),
+    roughnessMap: o.maps.roughnessMap,
+    roughness: 1.0, // roughnessMap carries the real values
+    metalness: 0.0,
+    thickness: 0.5,
+    attenuationColor: new THREE.Color('#d9534f'),
+    attenuationDistance: 0.4,
+    sheen: 0.14,
+    sheenRoughness: 0.65,
+    sheenColor: new THREE.Color(0xffcfb8),
+  });
+  enableEonDiffuse(mat, 0.74);
+  return applySkinSSS(mat, '#d9534f', 0.37, 0.5);
+}
+
+export interface FabricMaterialOptions {
+  color: THREE.ColorRepresentation;
+  sheenColor: THREE.ColorRepresentation;
+  weave: PbrTextureSet;
+  roughness?: number;
+  bumpScale?: number;
+}
+
+/** Cloth (jacket, sweater, cap): sheen 0.7 / sheenRoughness 0.8 + procedural weave map. */
+export function makeFabricMaterial(o: FabricMaterialOptions): THREE.MeshPhysicalMaterial {
+  const mat = new THREE.MeshPhysicalMaterial({
+    color: o.color,
+    map: o.weave.map,
+    // a baked normal map replaces the bump map (never both, or the relief is applied twice)
+    bumpMap: o.weave.normalMap ? null : o.weave.bumpMap,
+    bumpScale: o.bumpScale ?? 0.02,
+    roughnessMap: o.weave.roughnessMap,
+    roughness: o.roughness ?? 0.9,
+    metalness: 0,
+    sheen: 0.7,
+    sheenRoughness: 0.8,
+    sheenColor: new THREE.Color(o.sheenColor),
+  });
+  if (o.weave.normalMap) {
+    mat.normalMap = o.weave.normalMap;
+    mat.normalScale.set(0.6, 0.6);
+  }
+  return enableEonDiffuse(mat, 0.92);
 }
 
 /**
@@ -1301,27 +1412,60 @@ export function makeFabricWeaveTextures(
   rctx.fillStyle = 'rgb(224,224,224)';
   rctx.fillRect(0, 0, s, s);
 
+  // Plain weave: every cell is a warp thread passing over / under a weft thread. Each thread is a small
+  // rounded cylinder (bright centre → dark edges) with random fibre fuzz, so the cloth reads as real textile.
   const threadStep = Math.max(4, Math.round(s / 48));
+  const half = threadStep / 2;
   for (let y = 0; y < s; y += threadStep) {
     const evenRow = ((y / threadStep) | 0) % 2 === 0;
     for (let x = 0; x < s; x += threadStep) {
       const evenCol = ((x / threadStep) | 0) % 2 === 0;
-      const over = evenRow !== evenCol;
-      ctx.fillStyle = over ? 'rgba(255,255,255,0.09)' : 'rgba(10,14,18,0.12)';
-      ctx.fillRect(x, y, threadStep - 1, threadStep - 1);
+      const over = evenRow !== evenCol; // warp on top → vertical thread highlight, else weft → horizontal
+      const rnd = (((x * 73856093) ^ (y * 19349663)) >>> 0) % 100 / 100; // stable per-cell random
 
-      bctx.fillStyle = over ? 'rgba(196,196,196,0.38)' : 'rgba(72,72,72,0.38)';
-      bctx.fillRect(x, y, threadStep - 1, threadStep - 1);
+      // albedo: thread body lighter in the middle, dark seam between threads, slight per-thread tone variation
+      const tone = 0.07 + rnd * 0.06;
+      const g = over
+        ? ctx.createLinearGradient(x, y, x + threadStep, y)
+        : ctx.createLinearGradient(x, y, x, y + threadStep);
+      g.addColorStop(0, 'rgba(8,12,16,0.22)');
+      g.addColorStop(0.5, `rgba(255,255,255,${tone})`);
+      g.addColorStop(1, 'rgba(8,12,16,0.22)');
+      ctx.fillStyle = g;
+      ctx.fillRect(x, y, threadStep, threadStep);
 
-      rctx.fillStyle = over ? 'rgb(212,212,212)' : 'rgb(238,238,238)';
-      rctx.fillRect(x, y, threadStep - 1, threadStep - 1);
+      // bump: cylindrical thread profile, "over" threads sit higher
+      const hb = over
+        ? bctx.createLinearGradient(x, y, x + threadStep, y)
+        : bctx.createLinearGradient(x, y, x, y + threadStep);
+      const hi = over ? 214 : 176;
+      hb.addColorStop(0, 'rgba(60,60,60,0.65)');
+      hb.addColorStop(0.5, `rgba(${hi},${hi},${hi},0.75)`);
+      hb.addColorStop(1, 'rgba(60,60,60,0.65)');
+      bctx.fillStyle = hb;
+      bctx.fillRect(x, y, threadStep, threadStep);
+
+      // roughness: threads on top are slightly smoother, seams rougher
+      rctx.fillStyle = over ? 'rgb(206,206,206)' : 'rgb(236,236,236)';
+      rctx.fillRect(x, y, threadStep, threadStep);
+
+      // loose fibres
+      if (rnd > 0.55) {
+        ctx.fillStyle = 'rgba(255,255,255,0.10)';
+        ctx.fillRect(x + half * (0.4 + rnd), y + half * (0.3 + rnd), 1, 1);
+        bctx.fillStyle = 'rgba(190,190,190,0.5)';
+        bctx.fillRect(x + half * (0.4 + rnd), y + half * (0.3 + rnd), 1, 1);
+      }
     }
   }
 
+  const bumpMap = finalizeTexture(bc, false, repeatX, repeatY, maxAniso);
+  const normalMap = bumpToNormalTexture(bumpMap, 2.4) ?? undefined;
   return {
     map: finalizeTexture(c, true, repeatX, repeatY, maxAniso),
-    bumpMap: finalizeTexture(bc, false, repeatX, repeatY, maxAniso),
+    bumpMap,
     roughnessMap: finalizeTexture(rc, false, repeatX, repeatY, maxAniso),
+    normalMap: normalMap ?? undefined,
   };
 }
 

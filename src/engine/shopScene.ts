@@ -2,14 +2,15 @@ import * as THREE from 'three';
 import type { ShopCategory } from '../game/types';
 import { stdMat } from './models';
 import {
-  applySkinSSS,
   disposePbrSet,
   enableEonDiffuse,
   makeBrushedMetalTextures,
+  makeFabricMaterial,
   makeFabricWeaveTextures,
   makeHaloTexture,
   makeRugTexture,
   makeShopSignTexture,
+  makeSkinMaterial,
   makeSkinTextures,
   makeStoneTextures,
   makeWoodTextures,
@@ -651,41 +652,9 @@ export function createShopEnvironment(
   // Shopkeeper "Капитан Артур" — seasoned veteran fisherman with SSS skin pores, knit sweater & multi-pocket vest
   const keeper = new THREE.Group();
   const makeArthurSkin = (colorHex: number) =>
-    applySkinSSS(
-      enableEonDiffuse(
-        new THREE.MeshPhysicalMaterial({
-          color: colorHex,
-          map: arthurSkinTex.map,
-          normalMap: arthurSkinTex.normalMap,
-          normalScale: new THREE.Vector2(0.5, 0.5),
-          roughnessMap: arthurSkinTex.roughnessMap,
-          roughness: 1.0,
-          metalness: 0.0,
-          sheen: 0.16,
-          sheenRoughness: 0.62,
-          sheenColor: new THREE.Color(0xffc9b2),
-        }),
-        0.74
-      ),
-      0xd8462c,
-      0.38
-    );
+    makeSkinMaterial({ color: colorHex, maps: arthurSkinTex, normalScale: 0.5 });
   const makeArthurCloth = (colorHex: number, sheenHex: number, roughness = 0.9) =>
-    enableEonDiffuse(
-      new THREE.MeshPhysicalMaterial({
-        color: colorHex,
-        map: fabricTex.map,
-        bumpMap: fabricTex.bumpMap,
-        bumpScale: 0.016,
-        roughnessMap: fabricTex.roughnessMap,
-        roughness,
-        metalness: 0.0,
-        sheen: 0.72,
-        sheenRoughness: 0.85,
-        sheenColor: new THREE.Color(sheenHex),
-      }),
-      0.92
-    );
+    makeFabricMaterial({ color: colorHex, sheenColor: sheenHex, weave: fabricTex, roughness, bumpScale: 0.016 });
 
   const kSkin = makeArthurSkin(0xdfa880);
   const kSkinWarm = makeArthurSkin(0xc88962);
@@ -800,7 +769,7 @@ export function createShopEnvironment(
   // Classic skipper cap with gold braid cord & anchor emblem
   const kCapCrown = new THREE.Mesh(
     new THREE.CylinderGeometry(0.245, 0.232, 0.12, 20),
-    stdMat(0x131f2e, 0.72)
+    makeArthurCloth(0x131f2e, 0x4d6580, 0.8)
   );
   kCapCrown.position.y = 0.14;
   kHeadGroup.add(kCapCrown);

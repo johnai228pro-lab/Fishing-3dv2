@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { computeWaveSurface, getQualityProfile, type WaveSurfaceSample } from '../game/rules';
+import { computeWaveSurface, type WaveSurfaceSample } from '../game/rules';
 import type { GfxQuality } from '../game/types';
 
 export interface WaterSystem {
@@ -9,12 +9,21 @@ export interface WaterSystem {
   mirrorCam: THREE.PerspectiveCamera;
   textureMatrix: THREE.Matrix4;
   triggerRipple: (x: number, z: number, amp?: number) => void;
+  /**
+   * Renders the planar mirror pass. Runs on every 2nd call only (the RT keeps the previous result in
+   * between) unless `force` is set. Returns true when a pass was actually rendered.
+   */
   updateReflection: (
     renderer: THREE.WebGLRenderer,
     scene: THREE.Scene,
     mainCam: THREE.PerspectiveCamera,
-    hideOnReflect: THREE.Object3D[]
-  ) => void;
+    hideOnReflect: THREE.Object3D[],
+    force?: boolean
+  ) => boolean;
+  /** 0 = basic glints only, 1 = sky reflection, 2 = real planar reflection */
+  setReflectionMode: (mode: 0 | 1 | 2) => void;
+  /** square render-target side in px (256 Medium · 320 High · 384 Ultra) */
+  setReflectionRes: (res: number) => void;
   updateUniforms: (params: {
     time: number;
     wind: number;
@@ -71,11 +80,14 @@ export function createWaterSystem(
   normalMap: THREE.Texture,
   isSoftwareGl: boolean
 ): WaterSystem {
-  const rtSize = isSoftwareGl ? 512 : 512;
-  const reflectionRT = new THREE.WebGLRenderTarget(rtSize, rtSize, {
+  let reflRes = 256;
+  let reflFrame = 0;
+  let forceNext = true;
+  const reflectionRT = new THREE.WebGLRenderTarget(reflRes, reflRes, {
     minFilter: THREE.LinearFilter,
     magFilter: THREE.LinearFilter,
     format: THREE.RGBAFormat,
+    generateMipmaps: false,
   });
 
   const mirrorCam = new THREE.PerspectiveCamera(64, 1, 0.1, 650);
@@ -93,6 +105,7 @@ export function createWaterSystem(
     uWindDir: { value: 1 },
     uRtEnabled: { value: 1 },
     uPtEnabled: { value: 0 },
+    uReflMode: { value: 2 },
     uDetail: { value: 0.72 },
     uLinearOutput: { value: 0 },
     uIsWinter: { value: 0 },
@@ -166,6 +179,7 @@ export function createWaterSystem(
       uniform float uWindDir;
       uniform float uRtEnabled;
       uniform float uPtEnabled;
+      uniform float uReflMode;
       uniform float uDetail;
       uniform float uLinearOutput;
       uniform float uIsWinter;
@@ -359,13 +373,15 @@ export function createWaterSystem(
         vec3 fallbackRefl = mix(uSkyHorizon, uSkyZenith, skyGrad);
 
         vec2 projUv = vReflectUv.xy / max(vReflectUv.w, 0.0001);
-        vec2 distOffset = normal.xz * (0.044 + uWind * 0.036);
+        // Wave normals bend the mirror image; stronger at grazing angles (Fresnel) where the surface is a true mirror
+        vec2 distOffset = normal.xz * (0.044 + uWind * 0.036) * mix(1.55, 0.7, NdotV);
         vec2 reflUv = clamp(projUv + distOffset, vec2(0.004), vec2(0.996));
         vec3 planarRefl = texture2D(uReflectionMap, reflUv).rgb;
 
         vec3 ptBounceRefl = planarRefl * (1.03 + 0.12 * (1.0 - NdotV)) + mix(uSkyHorizon, uSunColor, 0.2) * (0.04 * max(uSunIntensity, 0.12));
         vec3 chosenPlanar = mix(planarRefl, ptBounceRefl, uPtEnabled);
-        vec3 reflection = mix(fallbackRefl, chosenPlanar, uRtEnabled);
+        vec3 basicRefl = mix(uSkyHorizon, uSkyZenith, 0.3) * 0.72;
+        vec3 reflection = uReflMode > 1.5 ? chosenPlanar : (uReflMode > 0.5 ? fallbackRefl : basicRefl);
 
         // Turquoise-sandy shallows transitioning smoothly into deep emerald-blue
         float shoreDepth = clamp((-vWorldPos.z + 5.8) / 23.0, 0.0, 1.0);
@@ -472,8 +488,14 @@ export function createWaterSystem(
     renderer: THREE.WebGLRenderer,
     scene: THREE.Scene,
     mainCam: THREE.PerspectiveCamera,
-    hideOnReflect: THREE.Object3D[]
-  ) {
+    hideOnReflect: THREE.Object3D[],
+    force = false
+  ): boolean {
+    // Half-rate update: the RT (and its texture matrix) stay untouched on odd frames, so they always match.
+    reflFrame++;
+    if (!force && !forceNext && (reflFrame & 1) === 1) return false;
+    forceNext = false;
+
     mainCam.updateMatrixWorld();
     mainCam.getWorldDirection(_camForward);
 
@@ -497,6 +519,7 @@ export function createWaterSystem(
     textureMatrix.multiply(mirrorCam.projectionMatrix);
     textureMatrix.multiply(mirrorCam.matrixWorldInverse);
 
+    // Small particles, grass, rod and the aim ring are skipped in the mirror pass (they are invisible at 256–384px anyway)
     const prevStates = hideOnReflect.map((o) => o.visible);
     hideOnReflect.forEach((o) => {
       o.visible = false;
@@ -505,17 +528,39 @@ export function createWaterSystem(
 
     const prevRT = renderer.getRenderTarget();
     const prevClip = renderer.clippingPlanes;
+    const prevShadowAuto = renderer.shadowMap.autoUpdate;
+    const prevShadowFlag = renderer.shadowMap.needsUpdate;
+    renderer.shadowMap.autoUpdate = false;
+    renderer.shadowMap.needsUpdate = false; // never re-render the sun shadow map for the mirror pass
     renderer.clippingPlanes = [_clipPlane];
     renderer.setRenderTarget(reflectionRT);
     renderer.clear();
     renderer.render(scene, mirrorCam);
     renderer.setRenderTarget(prevRT);
     renderer.clippingPlanes = prevClip;
+    renderer.shadowMap.autoUpdate = prevShadowAuto;
+    renderer.shadowMap.needsUpdate = prevShadowFlag;
 
     mesh.visible = true;
     hideOnReflect.forEach((o, i) => {
       o.visible = prevStates[i];
     });
+    return true;
+  }
+
+  function setReflectionMode(mode: 0 | 1 | 2) {
+    if (uniforms.uReflMode.value !== mode) {
+      uniforms.uReflMode.value = mode;
+      if (mode === 2) forceNext = true; // RT may hold stale pixels from before: refresh on the very next frame
+    }
+  }
+
+  function setReflectionRes(res: number) {
+    const r = Math.max(128, Math.min(512, Math.round(res)));
+    if (r === reflRes) return;
+    reflRes = r;
+    reflectionRT.setSize(r, r);
+    forceNext = true;
   }
 
   function updateUniforms(params: {
@@ -566,14 +611,9 @@ export function createWaterSystem(
     uniforms.uIsWinter.value = params.isWinter ? 1 : 0;
   }
 
-  function resize(width: number, height: number, swGl: boolean, quality: GfxQuality = 'medium') {
-    const profile = getQualityProfile(quality);
-    const maxRes = swGl ? 512 : quality === 'medium' ? 512 : quality === 'ultra' ? 1024 : Math.min(1536, profile.reflectionMaxRes);
-    const scale = swGl ? 0.5 : Math.min(0.5, profile.reflectionScale);
-    reflectionRT.setSize(
-      Math.min(maxRes, Math.max(256, Math.floor(width * scale))),
-      Math.min(maxRes, Math.max(256, Math.floor(height * scale)))
-    );
+  function resize(_width: number, _height: number, swGl: boolean, _quality: GfxQuality = 'medium') {
+    // The mirror RT is a fixed small square (set via setReflectionRes), independent of the screen size.
+    if (swGl) setReflectionRes(256);
   }
 
   function dispose() {
@@ -590,6 +630,8 @@ export function createWaterSystem(
     textureMatrix,
     triggerRipple,
     updateReflection,
+    setReflectionMode,
+    setReflectionRes,
     updateUniforms,
     resize,
     dispose,

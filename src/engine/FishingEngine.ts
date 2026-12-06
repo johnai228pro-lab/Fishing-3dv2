@@ -6,6 +6,7 @@ import {
   Effect,
   EffectComposer,
   EffectPass,
+  FXAAEffect,
   GodRaysEffect,
   KernelSize,
   RenderPass,
@@ -51,10 +52,12 @@ import {
   findNearestInteractable,
   getLevel,
   getQualityProfile,
+  gfxSettingsForQuality,
   nextGraphicsPreset,
   outdoorGroundHeight,
   persistSaveState,
   pickSpeciesIndex,
+  sanitizeGfxSettings,
   shouldSpookFish,
   stepBuoyancy,
   stepFightPhysics,
@@ -67,7 +70,9 @@ import type {
   FightStage,
   FishingPhase,
   FoodId,
+  ColorGradeId,
   GfxQuality,
+  GfxSettings,
   GraphicsPreset,
   HouseItemId,
   HudSnapshot,
@@ -126,35 +131,118 @@ import {
 } from './textures';
 import { createWaterSystem, waveHeightAt, waveSurfaceAt } from './water';
 
+interface GradeTemplate {
+  shadow: [number, number, number];
+  high: [number, number, number];
+  contrast: number;
+  sat: number;
+  fade: number;
+  grain: number;
+}
+
+/** Color-grading templates: split-toning (shadow / highlight tint), S-curve contrast, saturation, lifted blacks, film grain. */
+const GRADE_TEMPLATES: Record<ColorGradeId, GradeTemplate> = {
+  natural: { shadow: [0.98, 1.0, 1.02], high: [1.02, 1.0, 0.98], contrast: 0.16, sat: 1.05, fade: 0, grain: 0 },
+  warm: { shadow: [0.97, 0.98, 1.0], high: [1.12, 1.02, 0.86], contrast: 0.24, sat: 1.08, fade: 0, grain: 0 },
+  nordic: { shadow: [0.84, 0.97, 1.14], high: [0.92, 1.0, 1.1], contrast: 0.2, sat: 0.8, fade: 0.01, grain: 0 },
+  summer: { shadow: [0.95, 1.02, 1.0], high: [1.05, 1.03, 0.92], contrast: 0.18, sat: 1.3, fade: 0, grain: 0 },
+  vintage: { shadow: [1.04, 1.0, 0.88], high: [1.08, 0.99, 0.84], contrast: 0.14, sat: 0.78, fade: 0.05, grain: 0.035 },
+};
+
 const CINEMA_GRADE_FRAG = /* glsl */ `
 uniform float uStrength;
+uniform vec3 uShadowTint;
+uniform vec3 uHighTint;
+uniform float uContrast;
+uniform float uSaturation;
+uniform float uFade;
+uniform float uGrain;
 void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor) {
   vec3 c = max(inputColor.rgb, vec3(0.0));
   float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  // Subtle split-toning: cool teal shadows, warm sunlit highlights
-  vec3 shadowTint = vec3(0.92, 1.00, 1.05);
-  vec3 highTint = vec3(1.05, 1.00, 0.94);
-  vec3 tint = mix(shadowTint, highTint, smoothstep(0.18, 0.85, l));
-  c = mix(c, c * tint, 0.50 * uStrength);
+  vec3 tint = mix(uShadowTint, uHighTint, smoothstep(0.18, 0.85, l));
+  c = clamp(mix(c, c * tint, uStrength), 0.0, 1.0);
   vec3 sc = c * c * (3.0 - 2.0 * c);
-  c = mix(c, sc, 0.18 * uStrength);
+  c = mix(c, sc, uContrast * uStrength);
+  c = uFade + c * (1.0 - uFade);
   float l2 = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  c = mix(vec3(l2), c, 1.0 + 0.08 * uStrength);
+  c = mix(vec3(l2), c, uSaturation);
+  float n = fract(sin(dot(uv * vec2(1237.1, 947.3) + time, vec2(12.9898, 78.233))) * 43758.5453);
+  c += (n - 0.5) * uGrain;
   outputColor = vec4(clamp(c, 0.0, 1.0), inputColor.a);
 }
 `;
 
 class CinemaGradeEffect extends Effect {
   public strengthUniform: THREE.Uniform<number>;
+  private shadowU = new THREE.Uniform(new THREE.Vector3(1, 1, 1));
+  private highU = new THREE.Uniform(new THREE.Vector3(1, 1, 1));
+  private contrastU = new THREE.Uniform(0.16);
+  private satU = new THREE.Uniform(1.05);
+  private fadeU = new THREE.Uniform(0);
+  private grainU = new THREE.Uniform(0);
   constructor(strength = 0.75) {
     const uStrength = new THREE.Uniform(strength);
+    const uShadow = new THREE.Uniform(new THREE.Vector3(1, 1, 1));
+    const uHigh = new THREE.Uniform(new THREE.Vector3(1, 1, 1));
+    const uContrast = new THREE.Uniform(0.16);
+    const uSat = new THREE.Uniform(1.05);
+    const uFade = new THREE.Uniform(0);
+    const uGrain = new THREE.Uniform(0);
     super('CinemaGradeEffect', CINEMA_GRADE_FRAG, {
       blendFunction: BlendFunction.NORMAL,
-      uniforms: new Map<string, THREE.Uniform>([['uStrength', uStrength]]),
+      uniforms: new Map<string, THREE.Uniform>([
+        ['uStrength', uStrength],
+        ['uShadowTint', uShadow],
+        ['uHighTint', uHigh],
+        ['uContrast', uContrast],
+        ['uSaturation', uSat],
+        ['uFade', uFade],
+        ['uGrain', uGrain],
+      ]),
     });
     this.strengthUniform = uStrength;
+    this.shadowU = uShadow;
+    this.highU = uHigh;
+    this.contrastU = uContrast;
+    this.satU = uSat;
+    this.fadeU = uFade;
+    this.grainU = uGrain;
+  }
+
+  /** Applies a template plus the player's own saturation multiplier. */
+  public setLook(id: ColorGradeId, saturation: number) {
+    const t = GRADE_TEMPLATES[id] ?? GRADE_TEMPLATES.natural;
+    (this.shadowU.value as THREE.Vector3).set(t.shadow[0], t.shadow[1], t.shadow[2]);
+    (this.highU.value as THREE.Vector3).set(t.high[0], t.high[1], t.high[2]);
+    this.contrastU.value = t.contrast;
+    this.satU.value = t.sat * saturation;
+    this.fadeU.value = t.fade;
+    this.grainU.value = t.grain;
   }
 }
+
+const EXPOSURE_FRAG = /* glsl */ `
+uniform float uExposure;
+void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor) {
+  outputColor = vec4(inputColor.rgb * uExposure, inputColor.a);
+}
+`;
+
+/** Linear exposure multiplier applied to the HDR image before tone mapping. */
+class ExposureEffect extends Effect {
+  public exposureUniform: THREE.Uniform<number>;
+  constructor(exposure = 1) {
+    const u = new THREE.Uniform(exposure);
+    super('ExposureEffect', EXPOSURE_FRAG, {
+      blendFunction: BlendFunction.NORMAL,
+      uniforms: new Map<string, THREE.Uniform>([['uExposure', u]]),
+    });
+    this.exposureUniform = u;
+  }
+}
+
+const SHADOW_MAP_SIZES = { low: 512, medium: 1024, high: 2048 } as const;
 
 const PHASE_HINT: Record<FishingPhase, string> = {
   idle: 'WASD — ходьба · V — 1/3 лицо · Тяни экран — обзор · Зажми Пробел — заброс',
@@ -232,6 +320,13 @@ export class FishingEngine {
   private gradeEffect: CinemaGradeEffect | null = null;
   private vignetteEffect: VignetteEffect | null = null;
   private smaaPass: EffectPass | null = null;
+  private fxaaPass: EffectPass | null = null;
+  private fxaaEffect: FXAAEffect | null = null;
+  private exposureEffect: ExposureEffect | null = null;
+  private frameNo = 0;
+  private readonly lastShadowBoat = new THREE.Vector2(1e6, 1e6);
+  private gfxApplyTimer = 0;
+  private reflectionHide: THREE.Object3D[] | null = null;
   private smaaEffect: SMAAEffect | null = null;
   private dofPass: EffectPass | null = null;
   private dofEffect: DepthOfFieldEffect | null = null;
@@ -568,17 +663,16 @@ export class FishingEngine {
 
     this.isSoftwareGl = detectSoftwareWebGL();
     this.renderer = new THREE.WebGLRenderer({
-      antialias: !this.isSoftwareGl,
+      // No native MSAA (heavy on mobile GPUs): anti-aliasing is FXAA / SMAA in the post chain, see GfxSettings.aa
+      antialias: false,
       powerPreference: 'high-performance',
     });
     const initQ = this.save.gfxQuality ?? 'medium';
     const initProf = getQualityProfile(initQ, this.save.gfxMode === 'pt');
-    const initDprCap = initQ === 'ultra' || initQ === 'max' ? 2 : 1.5;
     this.loadedTexSize = initProf.textureSize;
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, initProf.pixelRatioCap, initDprCap)
-    );
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl && this.save.rt;
+    // Default Render Scale 1.15 ⇒ pixel ratio capped at min(devicePixelRatio, 1.25) (Android WebView friendly)
+    this.renderer.setPixelRatio(this.computePixelRatio());
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl && this.save.rt && this.save.gfx.shadows !== 'off';
     this.renderer.shadowMap.autoUpdate = false;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.toneMapping =
@@ -649,20 +743,20 @@ export class FishingEngine {
       const initH = this.container.clientHeight || window.innerHeight;
       this.composer = new EffectComposer(this.renderer, {
         frameBufferType: THREE.HalfFloatType,
-        multisampling: 4,
+        multisampling: 0, // heavy MSAA replaced by FXAA / SMAA passes
       });
 
       this.renderPass = new RenderPass(this.scene, this.cam);
       this.composer.addPass(this.renderPass);
 
       this.n8aoPass = new N8AOPostPass(this.scene, this.cam, initW, initH);
-      this.n8aoPass.configuration.halfRes = false;
+      this.n8aoPass.configuration.halfRes = true;
       this.n8aoPass.configuration.gammaCorrection = false;
-      this.n8aoPass.setQualityMode('Medium');
-      this.n8aoPass.configuration.aoSamples = 16;
-      this.n8aoPass.configuration.denoiseSamples = 16;
-      this.n8aoPass.configuration.denoiseRadius = 6;
-      this.n8aoPass.configuration.denoiseIterations = 2;
+      this.n8aoPass.setQualityMode('Low');
+      this.n8aoPass.configuration.aoSamples = 8;
+      this.n8aoPass.configuration.denoiseSamples = 8;
+      this.n8aoPass.configuration.denoiseRadius = 4;
+      this.n8aoPass.configuration.denoiseIterations = 1;
       this.n8aoPass.configuration.aoRadius = 0.75;
       this.n8aoPass.configuration.distanceFalloff = 1.0;
       this.n8aoPass.configuration.intensity = 0.85;
@@ -688,6 +782,7 @@ export class FishingEngine {
         intensity: 0.22,
         radius: 0.45,
       });
+      this.exposureEffect = new ExposureEffect(this.save.gfx.exposure);
       this.toneMappingEffect = new ToneMappingEffect({
         mode: ToneMappingMode.AGX,
       });
@@ -699,11 +794,17 @@ export class FishingEngine {
       this.hdrPass = new EffectPass(
         this.cam,
         this.bloomEffect,
+        this.exposureEffect,
         this.toneMappingEffect,
         this.gradeEffect,
         this.vignetteEffect
       );
       this.composer.addPass(this.hdrPass);
+
+      this.fxaaEffect = new FXAAEffect();
+      this.fxaaPass = new EffectPass(this.cam, this.fxaaEffect);
+      this.fxaaPass.enabled = false;
+      this.composer.addPass(this.fxaaPass);
 
       this.smaaEffect = new SMAAEffect({
         preset: SMAAPreset.HIGH,
@@ -736,13 +837,7 @@ export class FishingEngine {
 
     // Render initial scenic frame synchronously so Title screen immediately shows the lake
     this.stepSimulation(0.016);
-    if (this.save.rt && this.save.season !== 3) {
-      this.water.updateReflection(this.renderer, this.scene, this.cam, [
-        this.rodRig.pivot,
-        this.iceMesh,
-        this.aimRing,
-      ]);
-    }
+    this.renderWaterReflection(true);
     this.markShadowsDirty();
     this.renderScene();
 
@@ -2996,26 +3091,75 @@ export class FishingEngine {
 
   private isComposerActive(): boolean {
     if (this.isSoftwareGl || !this.composer) return false;
-    const q = this.save.gfxQuality ?? 'medium';
-    return q !== 'low';
+    // The post chain only runs when something needs it (keeps «Низкая» on the plain, cheapest path)
+    const g = this.save.gfx;
+    return (
+      g.ao !== 'off' ||
+      g.bloom > 0.005 ||
+      g.aa !== 'off' ||
+      g.grading !== 'natural' ||
+      Math.abs(g.exposure - 1) > 0.01 ||
+      Math.abs(g.saturation - 1) > 0.01 ||
+      Boolean(this.inspectFish)
+    );
+  }
+
+  /** Pixel ratio from Render Scale. At the default 1.15x this is min(devicePixelRatio, 1.25). */
+  private computePixelRatio(): number {
+    if (this.isSoftwareGl) return 1;
+    const dpr = window.devicePixelRatio || 1;
+    const scale = this.save.gfx.renderScale / 1.15;
+    return Math.min(2.5, Math.max(0.5, Math.min(dpr, 1.25) * scale));
+  }
+
+  private planarReflectionActive(): boolean {
+    return (
+      !this.inShop &&
+      !this.inHouse &&
+      !this.inspectFish &&
+      this.isRtEnabled() &&
+      this.save.season !== 3 &&
+      this.save.gfx.waterReflections === 'planar'
+    );
+  }
+
+  /** Mirror pass for the water. Hides the rod, aim ring, grass and tiny particles while it renders. */
+  private renderWaterReflection(force: boolean) {
+    if (!this.planarReflectionActive()) return;
+    if (!this.reflectionHide) {
+      this.reflectionHide = [
+        this.rodRig.pivot,
+        this.iceMesh,
+        this.aimRing,
+        this.grassIM,
+        this.flies,
+        this.dustMotes,
+        this.rainPoints,
+        this.snowPoints,
+        this.seasonPetals,
+      ].filter(Boolean) as THREE.Object3D[];
+    }
+    this.water.updateReflection(this.renderer, this.scene, this.cam, this.reflectionHide, force);
   }
 
   private syncN8aoSettings(inRoom: boolean) {
     if (!this.n8aoPass) return;
-    const q = this.save.gfxQuality ?? 'medium';
-    const n8aoAllowed = q === 'ultra' || q === 'max';
-    this.n8aoPass.enabled = this.isComposerActive() && this.isRtEnabled() && n8aoAllowed;
-    if (!this.n8aoPass.enabled) return;
-    this.n8aoPass.configuration.halfRes = false;
-    this.n8aoPass.configuration.gammaCorrection = false;
-    this.n8aoPass.setQualityMode(q === 'max' ? 'High' : 'Medium');
-    this.n8aoPass.configuration.aoSamples = q === 'max' ? 32 : 16;
-    this.n8aoPass.configuration.denoiseSamples = 16;
-    this.n8aoPass.configuration.denoiseRadius = 6;
-    this.n8aoPass.configuration.denoiseIterations = 2;
-    this.n8aoPass.configuration.aoRadius = inRoom ? 0.65 : 0.75;
-    this.n8aoPass.configuration.distanceFalloff = 1.0;
-    this.n8aoPass.configuration.intensity = inRoom ? 0.85 : q === 'max' ? 0.95 : 0.85;
+    const g = this.save.gfx;
+    const on = this.isComposerActive() && this.isRtEnabled() && g.ao !== 'off' && g.aoIntensity > 0.01;
+    this.n8aoPass.enabled = on;
+    if (!on) return;
+    const cfg = this.n8aoPass.configuration;
+    // setQualityMode resets samples/denoise, so the explicit values go after it
+    this.n8aoPass.setQualityMode(g.ao === 'high' ? 'Medium' : 'Low');
+    cfg.halfRes = true; // AO at half resolution (depth-aware upsampling) — big win on mobile GPUs
+    cfg.gammaCorrection = false;
+    cfg.aoSamples = g.ao === 'high' ? 16 : 8;
+    cfg.denoiseSamples = g.ao === 'high' ? 12 : 8;
+    cfg.denoiseRadius = 4;
+    cfg.denoiseIterations = g.ao === 'high' ? 2 : 1;
+    cfg.aoRadius = inRoom ? 0.65 : 0.75;
+    cfg.distanceFalloff = 1.0;
+    cfg.intensity = g.aoIntensity;
   }
 
   private applyRtSettings() {
@@ -3023,16 +3167,14 @@ export class FishingEngine {
     const ptOn = this.isPtEnabled();
     const q = this.save.gfxQuality ?? 'medium';
     const profile = getQualityProfile(q, ptOn);
+    const gfx = this.save.gfx;
     this.save.rt = rtOn;
 
     const w = this.container.clientWidth || window.innerWidth;
     const h = this.container.clientHeight || window.innerHeight;
     const composerActive = this.isComposerActive();
     if (!this.isSoftwareGl) {
-      const dpr = window.devicePixelRatio || 1;
-      const dprCap = q === 'ultra' || q === 'max' ? 2 : 1.5;
-      const pr = Math.min(dpr, profile.pixelRatioCap, dprCap);
-      this.renderer.setPixelRatio(pr);
+      this.renderer.setPixelRatio(this.computePixelRatio());
       this.renderer.setSize(w, h, false);
       this.renderer.toneMapping = composerActive ? THREE.NoToneMapping : THREE.AgXToneMapping;
     } else {
@@ -3040,19 +3182,21 @@ export class FishingEngine {
     }
 
     // Vegetation density scales with the graphics preset (InstancedMesh counts)
-    const dens = q === 'low' ? 0.35 : q === 'medium' ? 0.7 : 1;
+    const dens = q === 'low' ? 0.35 : q === 'medium' ? 0.7 : 1; // trees
+    const vegDens = gfx.vegetation; // grass & reeds: player slider 20–100 %
     const setDens = (im: THREE.InstancedMesh | undefined, f: number) => {
       if (im) im.count = Math.max(1, Math.round(im.instanceMatrix.count * f));
     };
-    setDens(this.reedIM, dens);
-    setDens(this.grassIM, q === 'low' ? 0.25 : dens);
+    setDens(this.reedIM, vegDens);
+    setDens(this.grassIM, vegDens);
     setDens(this.treeIM, dens);
     setDens(this.spruceIM, dens);
     setDens(this.shoreTreeIM, dens);
     setDens(this.willowIM, dens);
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl && rtOn;
-    this.sun.castShadow = !this.isSoftwareGl && rtOn;
-    this.renderer.toneMappingExposure = rtOn ? profile.exposure : 0.94;
+    const shadowsOn = !this.isSoftwareGl && rtOn && gfx.shadows !== 'off';
+    this.renderer.shadowMap.enabled = shadowsOn;
+    this.sun.castShadow = shadowsOn;
+    this.renderer.toneMappingExposure = (rtOn ? profile.exposure : 0.94) * gfx.exposure;
     this.markShadowsDirty();
 
     const inRoom = this.inShop || this.inHouse || Boolean(this.inspectFish);
@@ -3060,10 +3204,11 @@ export class FishingEngine {
     this.syncN8aoSettings(inRoom);
     if (this.bloomEffect) {
       const winterBloom = this.save.season === 3;
-      const bloomOn = this.save.bloom && rtOn && profile.bloomAllowed;
+      const bloomOn = this.save.bloom && rtOn && gfx.bloom > 0.005;
+      // High threshold keeps water/sky/snow from blowing out; the slider only scales the glow strength
       this.bloomEffect.luminanceMaterial.threshold = 1.08;
       this.bloomEffect.luminanceMaterial.smoothing = 0.22;
-      this.bloomEffect.intensity = bloomOn ? (winterBloom ? 0.16 : 0.22) : 0;
+      this.bloomEffect.intensity = bloomOn ? gfx.bloom * (winterBloom ? 0.75 : 1) : 0;
     }
     if (this.gradeEffect) {
       this.gradeEffect.strengthUniform.value = inRoom ? 0.22 : q === 'max' ? 0.9 : q === 'ultra' ? 0.8 : 0.6;
@@ -3072,8 +3217,15 @@ export class FishingEngine {
       this.vignetteEffect.darkness = inRoom ? 0.14 : profile.vignetteOpacity;
     }
     if (this.smaaPass) {
-      this.smaaPass.enabled = composerActive && profile.aaEnabled;
+      this.smaaPass.enabled = composerActive && gfx.aa === 'smaa';
     }
+    if (this.fxaaPass) {
+      this.fxaaPass.enabled = composerActive && gfx.aa === 'fxaa';
+    }
+    if (this.exposureEffect) {
+      this.exposureEffect.exposureUniform.value = gfx.exposure;
+    }
+    this.gradeEffect?.setLook(gfx.grading, gfx.saturation);
     if (this.dofPass) {
       this.dofPass.enabled = composerActive && Boolean(this.inspectFish);
     }
@@ -3082,15 +3234,16 @@ export class FishingEngine {
     // Cap shadow-map size by what the GPU supports (keep touch devices at <= 2048/4096 to stay at 60 FPS)
     const isTouch = typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0 && window.innerWidth < 1000;
     const shadowCap = Math.min(this.renderer.capabilities.maxTextureSize || 4096, isTouch ? 2048 : 4096);
-    const shadowSize = Math.min(profile.shadowMapSize, shadowCap);
-    if (!this.isSoftwareGl && this.sun.shadow.mapSize.x !== shadowSize) {
+    const shadowSize = Math.min(gfx.shadows === 'off' ? this.sun.shadow.mapSize.x : SHADOW_MAP_SIZES[gfx.shadows], shadowCap);
+    if (shadowsOn && this.sun.shadow.mapSize.x !== shadowSize) {
       this.sun.shadow.mapSize.set(shadowSize, shadowSize);
       this.sun.shadow.map?.dispose();
       this.sun.shadow.map = null;
       this.markShadowsDirty();
     }
 
-    if (this.loadedTexSize !== profile.textureSize) {
+    // «Своя» keeps whatever texture size is loaded (moving a slider must not rebuild all textures)
+    if (q !== 'custom' && this.loadedTexSize !== profile.textureSize) {
       this.rebuildProceduralTextures(q);
     }
 
@@ -3104,7 +3257,12 @@ export class FishingEngine {
     }
     this.shopEnv?.setPtMode(ptOn);
     this.houseEnv?.syncState(this.save.house, this.save.season, ptOn);
-    this.water?.resize(w, h, this.isSoftwareGl, q);
+    if (this.water) {
+      this.water.setReflectionRes(gfx.reflectionRes);
+      const wantPlanar = gfx.waterReflections === 'planar';
+      this.water.setReflectionMode(gfx.waterReflections === 'basic' ? 0 : wantPlanar && rtOn ? 2 : 1);
+      this.water.resize(w, h, this.isSoftwareGl, q);
+    }
     if (this.composer) {
       this.composer.setSize(w, h);
     }
@@ -4201,15 +4359,42 @@ export class FishingEngine {
     this.emitHud();
   }
 
+  /** Picks a preset (Низкая / Средняя / Высокая / Ультра) or restores the player's own «Своя» set. */
   public setGraphicsQuality(quality: GfxQuality) {
     soundEngine.unlock();
+    if (this.gfxApplyTimer) {
+      window.clearTimeout(this.gfxApplyTimer);
+      this.gfxApplyTimer = 0;
+    }
     this.save.gfxQuality = quality;
+    this.save.gfx = gfxSettingsForQuality(quality, this.save.gfxCustom, this.save.gfx);
+    if (quality === 'custom') this.save.gfxCustom = { ...this.save.gfx };
     this.applyRtSettings();
     persistSaveState(this.save);
     const profile = getQualityProfile(quality, this.isPtEnabled());
-    this.toast(`🖥️ Качество графики: ${profile.label} (${profile.shadowMapSize}px тени)`, 1800);
+    this.toast(`🖥️ Качество графики: ${profile.label}`, 1800);
     this.renderDirty();
     this.emitHud();
+  }
+
+  /**
+   * Live-applies individual graphics options (sliders / selectors) with no scene reload.
+   * The preset switches to «Своя»; the values are saved to localStorage with the rest of the save.
+   */
+  public setGraphicsSettings(patch: Partial<GfxSettings>) {
+    this.save.gfx = sanitizeGfxSettings({ ...this.save.gfx, ...patch }, this.save.gfx);
+    this.save.gfxQuality = 'custom';
+    this.save.gfxCustom = { ...this.save.gfx };
+    this.emitHud(); // UI reflects the new value immediately
+    if (this.gfxApplyTimer) window.clearTimeout(this.gfxApplyTimer);
+    // Coalesce rapid slider moves: render targets are resized once per burst, not per input event
+    this.gfxApplyTimer = window.setTimeout(() => {
+      this.gfxApplyTimer = 0;
+      if (this.disposed) return;
+      this.applyRtSettings();
+      persistSaveState(this.save);
+      this.renderDirty();
+    }, 70);
   }
 
   public toggleGodRays() {
@@ -4395,13 +4580,16 @@ export class FishingEngine {
   private renderScene() {
     // IBL is the biggest ambient term: dim it outdoors for contrasty shadow sides, full strength indoors
     this.scene.environmentIntensity = this.inShop || this.inHouse || this.inspectFish ? 1 : 0.6;
+    this.frameNo++;
     if (!this.isSoftwareGl && this.renderer.shadowMap.enabled) {
-      const moved = this.playerPos.distanceToSquared(this.lastShadowPos) > 0.04;
-      const period = this.inShop || this.inHouse ? 0.12 : 0.25;
-      if (this.shadowsDirty || moved || this.t - this.lastShadowClock > period) {
+      // shadowMap.autoUpdate is false: the shadow map is re-rendered only on demand
+      const playerMoved = this.playerPos.distanceToSquared(this.lastShadowPos) > 0.04;
+      const boatMoved = this._boatPos2D.distanceToSquared(this.lastShadowBoat) > 0.0004;
+      if (this.shadowsDirty || playerMoved || boatMoved || (this.frameNo & 3) === 0) {
         this.renderer.shadowMap.needsUpdate = true;
         this.shadowsDirty = false;
         this.lastShadowPos.copy(this.playerPos);
+        this.lastShadowBoat.copy(this._boatPos2D);
         this.lastShadowClock = this.t;
       }
     }
@@ -4415,13 +4603,7 @@ export class FishingEngine {
   private renderDirty() {
     if (this.disposed) return;
     this.stepSimulation(0.016);
-    if (!this.inShop && !this.inHouse && !this.inspectFish && this.isRtEnabled() && this.save.season !== 3) {
-      this.water.updateReflection(this.renderer, this.scene, this.cam, [
-        this.rodRig.pivot,
-        this.iceMesh,
-        this.aimRing,
-      ]);
-    }
+    this.renderWaterReflection(true);
     this.renderScene();
   }
 
@@ -4467,14 +4649,7 @@ export class FishingEngine {
     this.lastPerf = now;
 
     this.stepSimulation(dt);
-
-    if (!this.inShop && !this.inHouse && !this.inspectFish && this.isRtEnabled() && this.save.season !== 3) {
-      this.water.updateReflection(this.renderer, this.scene, this.cam, [
-        this.rodRig.pivot,
-        this.iceMesh,
-        this.aimRing,
-      ]);
-    }
+    this.renderWaterReflection(false); // planar mirror pass, rendered every 2nd frame only
     this.renderScene();
 
     this.hudEmitClock += dt;
@@ -5816,6 +5991,7 @@ export class FishingEngine {
 
   public dispose() {
     this.disposed = true;
+    if (this.gfxApplyTimer) window.clearTimeout(this.gfxApplyTimer);
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
     window.clearTimeout(this.thunderTimerId);

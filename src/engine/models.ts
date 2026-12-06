@@ -3,11 +3,12 @@ import { mergeGeometries, mergeVertices } from 'three/examples/jsm/utils/BufferG
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import type { FishSpecies } from '../game/types';
 import {
-  applySkinSSS,
   enableEonDiffuse,
+  makeFabricMaterial,
   makeFabricWeaveTextures,
   makeFishTextures,
   makeHaloTexture,
+  makeSkinMaterial,
   makeSkinTextures,
   type PbrTextureSet,
 } from './textures';
@@ -937,42 +938,10 @@ export function buildPlayerRig(): PlayerRig {
   const skinTex = makeSkinTextures(4, 256);
   const clothTex = makeFabricWeaveTextures('#ffffff', 6, 6, 4, 256);
 
-  const skinMat = applySkinSSS(
-    enableEonDiffuse(
-      new THREE.MeshPhysicalMaterial({
-        color: 0xe6b592,
-        map: skinTex.map,
-        normalMap: skinTex.normalMap,
-        normalScale: new THREE.Vector2(0.45, 0.45),
-        roughnessMap: skinTex.roughnessMap,
-        roughness: 1.0,
-        metalness: 0.0,
-        sheen: 0.14,
-        sheenRoughness: 0.65,
-        sheenColor: new THREE.Color(0xffcfb8),
-      }),
-      0.72
-    ),
-    0xd8462c,
-    0.36
-  );
+  const skinMat = makeSkinMaterial({ color: 0xe6b592, maps: skinTex, normalScale: 0.45 });
 
   const clothMat = (color: number, sheenHex: number, roughness = 0.9) =>
-    enableEonDiffuse(
-      new THREE.MeshPhysicalMaterial({
-        color,
-        map: clothTex.map,
-        bumpMap: clothTex.bumpMap,
-        bumpScale: 0.014,
-        roughnessMap: clothTex.roughnessMap,
-        roughness,
-        metalness: 0,
-        sheen: 0.68,
-        sheenRoughness: 0.84,
-        sheenColor: new THREE.Color(sheenHex),
-      }),
-      0.92
-    );
+    makeFabricMaterial({ color, sheenColor: sheenHex, weave: clothTex, roughness, bumpScale: 0.014 });
 
   const shirtMat = clothMat(0x2d4e6e, 0x8cb4d8, 0.9);
   const vestMat = clothMat(0x6e5e44, 0xc8b89a, 0.94);
