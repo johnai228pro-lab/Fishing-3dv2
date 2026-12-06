@@ -73,7 +73,15 @@ export const GameHud: React.FC<GameHudProps> = ({
   const comboMul = getComboMultiplier(save.streak);
   const currentLoc = LOCATIONS[save.loc] ?? LOCATIONS[0];
   const qualityTag =
-    save.gfxQuality === 'max' ? 'Макс.' : save.gfxQuality === 'ultra' ? 'Ультра' : save.gfxQuality === 'low' ? 'Низк.' : 'Средн.';
+    save.gfxQuality === 'ultra' || save.gfxQuality === 'max'
+      ? 'Ультра'
+      : save.gfxQuality === 'high'
+      ? 'Высок.'
+      : save.gfxQuality === 'custom'
+      ? 'Своя'
+      : save.gfxQuality === 'low'
+      ? 'Низк.'
+      : 'Средн.';
 
   const fightPrompt =
     hud.fightStage === 'jump'

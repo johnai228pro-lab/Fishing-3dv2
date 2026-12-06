@@ -22,8 +22,8 @@ const GFX_PRESETS: Array<{ id: GraphicsPreset; label: string; desc: string }> = 
 const PC_QUALITIES: Array<{ id: GfxQuality; label: string }> = [
   { id: 'low', label: 'Низкая' },
   { id: 'medium', label: 'Средняя' },
+  { id: 'high', label: 'Высокая' },
   { id: 'ultra', label: 'Ультра' },
-  { id: 'max', label: 'Максимум' },
 ];
 
 const CONTROL_MODES: Array<{ id: ControlMode; label: string }> = [
