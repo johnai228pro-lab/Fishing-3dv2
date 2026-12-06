@@ -20,7 +20,7 @@ jobs:
       - name: Сборка веб-версии игры
         run: |
           npm install --legacy-peer-deps
-          npm run build
+          npx vite build --base=./
 
       - name: Создание точки входа Electron
         run: |
@@ -45,12 +45,11 @@ jobs:
       - name: Упаковка в Windows EXE
         run: |
           npm install electron electron-builder --save-dev --legacy-peer-deps
-          node -e "const fs=require('fs'); const p=JSON.parse(fs.readFileSync('package.json')); p.main='electron-main.js'; p.version='2.0.0'; p.build={appId:'com.fishing3d.game',productName:'Fishing 3D',files:['dist/**/*','electron-main.js','icon.png'],win:{target:'portable',icon:'icon.png'}}; fs.writeFileSync('package.json', JSON.stringify(p,null,2));"
+          node -e "const fs=require('fs'); const p=JSON.parse(fs.readFileSync('package.json')); p.main='electron-main.js'; p.version='2.0.0'; p.build={appId:'com.fishing3d.game',productName:'Fishing 3D',directories:{output:'release'},files:['dist/**/*','electron-main.js','icon.png'],win:{target:'portable',icon:'icon.png'}}; fs.writeFileSync('package.json', JSON.stringify(p,null,2));"
           npx electron-builder --win portable
 
       - name: Сохранение готового EXE
         uses: actions/upload-artifact@v4
         with:
           name: Fishing-3D-Windows-EXE
-          path: dist-electron/*.exe
-          
+          path: release/*.exe
