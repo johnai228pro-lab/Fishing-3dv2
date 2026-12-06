@@ -14,7 +14,37 @@ export type FightStage = 'reel' | 'jump';
 
 export type GraphicsPreset = 'off' | 'rt' | 'pt';
 
-export type GfxQuality = 'low' | 'medium' | 'ultra' | 'max';
+/** 'max' is a legacy id (old saves); it is migrated to 'ultra' on load and never offered in the UI. */
+export type GfxQuality = 'low' | 'medium' | 'high' | 'ultra' | 'max' | 'custom';
+
+export type ShadowQuality = 'off' | 'low' | 'medium' | 'high'; // off / 512 / 1024 / 2048
+export type WaterReflectionMode = 'basic' | 'sky' | 'planar';
+export type AoMode = 'off' | 'low' | 'high';
+export type AntiAliasMode = 'off' | 'fxaa' | 'smaa';
+export type ColorGradeId = 'natural' | 'warm' | 'nordic' | 'summer' | 'vintage';
+
+/** Every live-tunable graphics option. Persisted in the save (localStorage) and applied without reloading the scene. */
+export interface GfxSettings {
+  /** 0.70 – 1.75, relative render resolution (1.15 = default) */
+  renderScale: number;
+  shadows: ShadowQuality;
+  waterReflections: WaterReflectionMode;
+  /** planar reflection render-target side in px (256 Medium · 320 High · 384 Ultra) */
+  reflectionRes: 256 | 320 | 384;
+  ao: AoMode;
+  /** N8AO intensity 0.0 – 1.5 */
+  aoIntensity: number;
+  /** grass & reed density, 0.2 – 1.0 */
+  vegetation: number;
+  /** bloom intensity 0.0 – 0.8 */
+  bloom: number;
+  aa: AntiAliasMode;
+  grading: ColorGradeId;
+  /** exposure multiplier 0.6 – 1.5 */
+  exposure: number;
+  /** saturation multiplier 0.5 – 1.5 */
+  saturation: number;
+}
 
 export type ControlMode = 'auto' | 'mobile' | 'pc';
 
@@ -87,6 +117,10 @@ export interface SaveState {
   rt: boolean;
   gfxMode: GraphicsPreset;
   gfxQuality: GfxQuality;
+  /** currently applied graphics options (preset values or the player's own) */
+  gfx: GfxSettings;
+  /** last «Своя» configuration, restored when the player picks the custom preset again */
+  gfxCustom: GfxSettings | null;
   godRays: boolean;
   bloom: boolean;
   silentMode: boolean;

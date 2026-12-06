@@ -21,6 +21,8 @@ import {
   findNearestInteractable,
   getLevel,
   getQualityProfile,
+  gfxSettingsForQuality,
+  sanitizeGfxSettings,
   nextGraphicsPreset,
   outdoorGroundHeight,
   pickSpeciesIndex,
@@ -312,3 +314,26 @@ test('rainbow visibility and wind sway respond smoothly to weather and sun', () 
 });
 
 
+
+test('graphics settings are clamped, validated and mapped from presets', () => {
+  const base = gfxSettingsForQuality('medium', null, gfxSettingsForQuality('low', null, {} as never));
+  assert.equal(base.renderScale, 1.15);
+  assert.equal(base.reflectionRes, 256);
+  assert.equal(gfxSettingsForQuality('ultra', null, base).reflectionRes, 384);
+  assert.equal(gfxSettingsForQuality('max', null, base).aa, 'smaa'); // legacy id behaves like Ultra
+
+  const dirty = sanitizeGfxSettings(
+    { renderScale: 99, bloom: -3, vegetation: 0, aoIntensity: 7, aa: 'msaa', shadows: 'huge', reflectionRes: 999 },
+    base
+  );
+  assert.equal(dirty.renderScale, 1.75);
+  assert.equal(dirty.bloom, 0);
+  assert.equal(dirty.vegetation, 0.2);
+  assert.equal(dirty.aoIntensity, 1.5);
+  assert.equal(dirty.aa, base.aa);
+  assert.equal(dirty.shadows, base.shadows);
+  assert.equal(dirty.reflectionRes, base.reflectionRes);
+
+  const custom = { ...base, bloom: 0.5 };
+  assert.equal(gfxSettingsForQuality('custom', custom, base).bloom, 0.5);
+});

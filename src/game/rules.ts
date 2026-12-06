@@ -1,6 +1,7 @@
 import {
   DEFAULT_SAVE,
   FOODS,
+  GFX_PRESETS,
   HOUSE_ITEMS,
   HOUSE_LEVELS,
   LOCATIONS,
@@ -14,6 +15,7 @@ import type {
   ControlMode,
   FoodId,
   GfxQuality,
+  GfxSettings,
   GraphicsPreset,
   HouseItemId,
   HouseState,
@@ -207,6 +209,26 @@ export interface QualityProfile {
 }
 
 export function getQualityProfile(quality: GfxQuality, ptEnabled = false): QualityProfile {
+  if (quality === 'high' || quality === 'custom') {
+    // «Высокая»: 1024 shadows come from GfxSettings; textures stay 512 so Android WebView memory is safe.
+    return {
+      textureSize: 512,
+      shadowMapSize: 2048,
+      pixelRatioCap: 1.75,
+      waterDetail: 0.85,
+      reflectionMaxRes: 1024,
+      reflectionScale: 0.9,
+      bloomAllowed: true,
+      bloomStrength: ptEnabled ? 0.13 : 0.1,
+      bloomThreshold: 1.5,
+      bloomRadius: 0.3,
+      exposure: ptEnabled ? 1.0 : 0.97,
+      godRaysAllowed: true,
+      vignetteOpacity: 0.3,
+      aaEnabled: true,
+      label: quality === 'custom' ? 'Своя (ручная настройка)' : 'Высокая (512px PBR · 2048px тени)',
+    };
+  }
   if (quality === 'low') {
     return {
       textureSize: 256,
@@ -752,6 +774,38 @@ export function findNearestInteractable(
   return best;
 }
 
+const clampNum = (v: unknown, lo: number, hi: number, fallback: number): number =>
+  typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : fallback;
+
+/** Validates untrusted (localStorage) graphics options; anything missing or out of range falls back. */
+export function sanitizeGfxSettings(raw: unknown, fallback: GfxSettings): GfxSettings {
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Partial<Record<keyof GfxSettings, unknown>>;
+  const pick = <T extends string>(v: unknown, allowed: readonly T[], fb: T): T =>
+    typeof v === 'string' && (allowed as readonly string[]).includes(v) ? (v as T) : fb;
+  const res = r.reflectionRes === 320 || r.reflectionRes === 384 || r.reflectionRes === 256 ? r.reflectionRes : fallback.reflectionRes;
+  return {
+    renderScale: clampNum(r.renderScale, 0.7, 1.75, fallback.renderScale),
+    shadows: pick(r.shadows, ['off', 'low', 'medium', 'high'] as const, fallback.shadows),
+    waterReflections: pick(r.waterReflections, ['basic', 'sky', 'planar'] as const, fallback.waterReflections),
+    reflectionRes: res,
+    ao: pick(r.ao, ['off', 'low', 'high'] as const, fallback.ao),
+    aoIntensity: clampNum(r.aoIntensity, 0, 1.5, fallback.aoIntensity),
+    vegetation: clampNum(r.vegetation, 0.2, 1, fallback.vegetation),
+    bloom: clampNum(r.bloom, 0, 0.8, fallback.bloom),
+    aa: pick(r.aa, ['off', 'fxaa', 'smaa'] as const, fallback.aa),
+    grading: pick(r.grading, ['natural', 'warm', 'nordic', 'summer', 'vintage'] as const, fallback.grading),
+    exposure: clampNum(r.exposure, 0.6, 1.5, fallback.exposure),
+    saturation: clampNum(r.saturation, 0.5, 1.5, fallback.saturation),
+  };
+}
+
+/** Option values a quality id stands for (custom → the player's own saved set). */
+export function gfxSettingsForQuality(quality: GfxQuality, custom: GfxSettings | null, current: GfxSettings): GfxSettings {
+  if (quality === 'custom') return { ...(custom ?? current) };
+  if (quality === 'max') return { ...GFX_PRESETS.ultra };
+  return { ...GFX_PRESETS[quality] };
+}
+
 export function loadSaveState(): SaveState {
   try {
     const raw = localStorage.getItem('fish3d_rt');
@@ -765,9 +819,14 @@ export function loadSaveState(): SaveState {
         : 'rt';
     const rawQuality = parsed.gfxQuality as string | undefined;
     const validQuality: GfxQuality =
-      rawQuality === 'low' || rawQuality === 'medium' || rawQuality === 'ultra' || rawQuality === 'max'
+      rawQuality === 'low' || rawQuality === 'medium' || rawQuality === 'high' || rawQuality === 'ultra' || rawQuality === 'custom'
         ? rawQuality
+        : rawQuality === 'max'
+        ? 'ultra' // legacy «Максимум» preset
         : 'medium';
+    const presetBase: GfxSettings = validQuality === 'custom' ? DEFAULT_SAVE.gfx : GFX_PRESETS[validQuality];
+    const validGfxSettings = sanitizeGfxSettings(parsed.gfx, presetBase);
+    const validGfxCustom = parsed.gfxCustom ? sanitizeGfxSettings(parsed.gfxCustom, DEFAULT_SAVE.gfx) : null;
     const validControl: ControlMode =
       parsed.controlMode === 'auto' ||
       parsed.controlMode === 'mobile' ||
@@ -784,6 +843,8 @@ export function loadSaveState(): SaveState {
       ...parsed,
       gfxMode: validGfx,
       gfxQuality: validQuality,
+      gfx: validGfxSettings,
+      gfxCustom: validGfxCustom,
       controlMode: validControl,
       cameraView: validCamera,
       godRays: typeof parsed.godRays === 'boolean' ? parsed.godRays : true,
