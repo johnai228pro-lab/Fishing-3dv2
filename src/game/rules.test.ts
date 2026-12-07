@@ -6,8 +6,11 @@ import {
   applyCatchToQuest,
   applyNeedDecay,
   buyHouseFurniture,
+  canEnterWaterFromShore,
   clampHousePosition,
   clampOutdoorPosition,
+  clampShopPosition,
+  clampSwimPosition,
   computeCastDistance,
   computeFishWeights,
   computeHouseBonuses,
@@ -18,8 +21,13 @@ import {
   computeWaveSurface,
   computeWindSwayAngle,
   consumeFoodItem,
+  cookFishAtCampfire,
   findNearestInteractable,
+  findShopInteractable,
+  getFishBagCapacity,
   getLevel,
+  getMaxLineCapacity,
+  getPcCooldownRemainingSec,
   getQualityProfile,
   gfxSettingsForQuality,
   sanitizeGfxSettings,
@@ -27,10 +35,12 @@ import {
   outdoorGroundHeight,
   pickSpeciesIndex,
   resolveControlScheme,
+  sellAllFishBasket,
   shouldSpookFish,
   stepBuoyancy,
   stepFightPhysics,
   stepShoreNoise,
+  tryUseHousePc,
   upgradeHouseShell,
 } from './rules';
 
@@ -224,13 +234,35 @@ test('house construction, furniture upgrades, and bonuses work properly', () => 
   assert.ok(bonuses.xpMultiplier > 1);
   assert.ok(bonuses.energyDecayMul < 1);
   assert.ok(bonuses.biteSpeedBoost > 1);
+
+  // PC 90s cooldown anti-dupe check
+  const t0 = 1_700_000_000_000;
+  const firstUse = tryUseHousePc(trophyBuy.next, t0);
+  assert.equal(firstUse.used, true);
+  assert.ok(firstUse.next.money > trophyBuy.next.money);
+  assert.equal(getPcCooldownRemainingSec(firstUse.next.house, t0 + 30_000), 60);
+  const dupeAttempt = tryUseHousePc(firstUse.next, t0 + 30_000);
+  assert.equal(dupeAttempt.used, false);
+  assert.equal(dupeAttempt.next.money, firstUse.next.money);
+  const readyAgain = tryUseHousePc(firstUse.next, t0 + 91_000);
+  assert.equal(readyAgain.used, true);
 });
 
 test('outdoor and indoor clamping, ground heights, and proximity interactables work properly', () => {
   const pierClamp = clampOutdoorPosition(4.5, 2.0);
   assert.equal(pierClamp.onPier, true);
-  assert.ok(Math.abs(pierClamp.x) <= 1.75);
+  assert.ok(Math.abs(pierClamp.x) <= 1.25);
+
+  // Walking off the front edge of the pier over open water is strictly blocked at z >= 1.2
+  const pierEdge = clampOutdoorPosition(0, -3.5);
+  assert.equal(pierEdge.onPier, true);
+  assert.ok(pierEdge.z >= 1.2);
   assert.equal(outdoorGroundHeight(0, 3), 0.82);
+
+  // Walking along shore off the pier stays on dry sand (z >= 7.85)
+  const shoreEdge = clampOutdoorPosition(6.0, 7.85);
+  assert.equal(shoreEdge.onPier, false);
+  assert.ok(shoreEdge.z >= 7.85);
 
   const shoreClamp = clampOutdoorPosition(50, 50);
   assert.equal(shoreClamp.onPier, false);
@@ -319,8 +351,9 @@ test('graphics settings are clamped, validated and mapped from presets', () => {
   const base = gfxSettingsForQuality('medium', null, gfxSettingsForQuality('low', null, {} as never));
   assert.equal(base.renderScale, 1.15);
   assert.equal(base.reflectionRes, 256);
-  assert.equal(gfxSettingsForQuality('ultra', null, base).reflectionRes, 384);
-  assert.equal(gfxSettingsForQuality('max', null, base).aa, 'smaa'); // legacy id behaves like Ultra
+  assert.equal(gfxSettingsForQuality('ultra', null, base).reflectionRes, 512);
+  assert.equal(gfxSettingsForQuality('max', null, base).reflectionRes, 768);
+  assert.equal(gfxSettingsForQuality('max', null, base).aa, 'smaa');
 
   const dirty = sanitizeGfxSettings(
     { renderScale: 99, bloom: -3, vegetation: 0, aoIntensity: 7, aa: 'msaa', shadows: 'huge', reflectionRes: 999 },
@@ -336,4 +369,45 @@ test('graphics settings are clamped, validated and mapped from presets', () => {
 
   const custom = { ...base, bloom: 0.5 };
   assert.equal(gfxSettingsForQuality('custom', custom, base).bloom, 0.5);
+});
+
+test('fish basket selling, campfire cooking, accelerated decay, shop walk and swim bounds', () => {
+  assert.ok(getMaxLineCapacity(1, 2) > getMaxLineCapacity(1, 0));
+  assert.ok(getFishBagCapacity(2) > getFishBagCapacity(0));
+
+  const startState = {
+    ...structuredClone(DEFAULT_SAVE),
+    fishBag: [
+      { id: 'f1', speciesIdx: 0, weight: 0.8, locIdx: 0, isRecord: false, sellPrice: 120 },
+      { id: 'f2', speciesIdx: 2, weight: 3.1, locIdx: 0, isRecord: true, sellPrice: 310 },
+    ],
+  };
+
+  const cooked = cookFishAtCampfire(startState);
+  assert.equal(cooked.cooked, true);
+  assert.equal(cooked.next.fishBag.length, 1);
+  assert.equal(cooked.next.inv.grilledFish, 1);
+
+  const sold = sellAllFishBasket(cooked.next);
+  assert.equal(sold.count, 1);
+  assert.equal(sold.earned, 310);
+  assert.equal(sold.next.money, startState.money + 310);
+  assert.equal(sold.next.fishBag.length, 0);
+
+  const rest = applyNeedDecay({ hunger: 60, thirst: 60, energy: 60 }, 1, false);
+  const sprintFight = applyNeedDecay({ hunger: 60, thirst: 60, energy: 60 }, 1, false, {
+    sprinting: true,
+    fighting: true,
+  });
+  assert.ok(sprintFight.hunger < rest.hunger && sprintFight.thirst < rest.thirst);
+
+  const clampedShop = clampShopPosition(0, -1.6);
+  assert.ok(clampedShop.z >= -0.55 || clampedShop.z <= -2.65 || Math.abs(clampedShop.x) >= 3.55);
+  assert.equal(findShopInteractable(0, 0.2, 2, 430)?.id, 'shop_counter');
+  assert.equal(findShopInteractable(0, 5.7, 0, 0)?.id, 'shop_exit');
+
+  assert.equal(canEnterWaterFromShore(4.0, 7.9, 1), true);
+  assert.equal(canEnterWaterFromShore(4.0, 7.9, 3), false);
+  const swimSafe = clampSwimPosition(0, 4.0);
+  assert.ok(Math.abs(swimSafe.x) >= 1.65 || swimSafe.z <= 0.75);
 });

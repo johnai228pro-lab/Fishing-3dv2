@@ -10,7 +10,10 @@ import type {
   ShopCategory,
 } from './types';
 
-export const ROD_CAP = [4, 10, 28, 95] as const;
+export const ROD_CAP = [4, 10, 28, 95, 145] as const;
+export const LINE_CAP = [4, 14, 38, 125] as const;
+export const BAG_CAP = [6, 12, 20, 32] as const;
+export const BOAT_BONUS = [0, 0.08, 0.16, 0.28] as const;
 
 export const WEATHER_MODES = [
   { icon: '☀️', name: 'Ясно', wind: 0.12 },
@@ -170,20 +173,62 @@ export const SPECIES: FishSpecies[] = [
 ];
 
 export const FOODS: Record<FoodId, FoodItem> = {
-  bread: { n: '🥖 Сэндвич рыбака', h: 26, t: -5, e: 6, c: 35, d: '+26 сытость' },
-  burger: { n: '🍔 Горячий бургер', h: 50, t: -8, e: 14, c: 75, d: '+50 сытость, +14 бодрость' },
-  steak: { n: '🥩 Стейк на углях', h: 80, t: -4, e: 28, c: 140, d: '+80 сытость, +28 бодрость' },
-  water: { n: '💧 Родниковая вода', h: 0, t: 45, e: 6, c: 25, d: '+45 жажда' },
-  coffee: { n: '☕ Термос с кофе', h: 6, t: 24, e: 38, c: 55, d: '+38 бодрость, +24 жажда' },
-  energy: { n: '⚡ Энергетик', h: 0, t: 28, e: 65, c: 95, d: '+65 бодрость!' },
+  bread: { n: '🥖 Хлеб и сыр', h: 26, t: -4, e: 8, c: 30, d: '+26 сытость, +8 бодрость', buffSec: 20 },
+  burger: { n: '🍔 Горячий бургер', h: 50, t: -8, e: 14, c: 75, d: '+50 сытость, +14 бодрость', buffSec: 30 },
+  stew: { n: '🥫 Тушёнка в банке', h: 64, t: -2, e: 22, c: 95, d: '+64 сытость, +22 бодрость', buffSec: 40 },
+  steak: { n: '🥩 Стейк на углях', h: 80, t: -4, e: 28, c: 140, d: '+80 сытость, +28 бодрость', buffSec: 50 },
+  grilledFish: {
+    n: '🐟 Жареная рыба у костра',
+    h: 58,
+    t: 4,
+    e: 34,
+    c: 110,
+    d: '+58 сытость, +34 бодрость, реген сил 45с',
+    buffSec: 45,
+  },
+  water: { n: '💧 Родниковая вода', h: 0, t: 45, e: 8, c: 25, d: '+45 жажда, +8 бодрость', buffSec: 20 },
+  tea: { n: '🍵 Чай в термосе', h: 8, t: 42, e: 24, c: 45, d: '+42 жажда, +24 бодрость, реген 35с', buffSec: 35 },
+  coffee: { n: '☕ Термос с кофе', h: 6, t: 24, e: 38, c: 55, d: '+38 бодрость, +24 жажда', buffSec: 35 },
+  energy: { n: '⚡ Энергетик', h: 0, t: 28, e: 65, c: 95, d: '+65 бодрость!', buffSec: 40 },
   chum: {
-    n: '🌾 Пачка прикормки',
+    n: '🌾 Универсальная прикормка',
     h: 0,
     t: 0,
     e: 0,
     c: 60,
     d: 'Привлекает крупную рыбу (+45% клёв)',
     isChum: true,
+    chumGroup: 'all',
+  },
+  chumCarp: {
+    n: '🌽 Карповый жмых',
+    h: 0,
+    t: 0,
+    e: 0,
+    c: 85,
+    d: 'Мощно притягивает карпа и окуня',
+    isChum: true,
+    chumGroup: 'carp',
+  },
+  chumPredator: {
+    n: '🥩 Привада на хищника',
+    h: 0,
+    t: 0,
+    e: 0,
+    c: 115,
+    d: 'Приманивает щуку, форель, лосося и тунца',
+    isChum: true,
+    chumGroup: 'predator',
+  },
+  chumBottom: {
+    n: '🪱 Донный микс на сома',
+    h: 0,
+    t: 0,
+    e: 0,
+    c: 120,
+    d: 'Выманивает донных гигантов: сома, камбалу, палтуса',
+    isChum: true,
+    chumGroup: 'bottom',
   },
 };
 
@@ -257,13 +302,19 @@ export const SHOP_CATALOG: Record<
 > = {
   rod: {
     title: 'Удилище',
-    desc: 'Крепче леска (до 95 кг), дальше заброс и точнее контроль',
-    costs: [300, 900, 2500],
-    tiers: ['Бамбук Classic', 'Композит River', 'Карбон Pro', 'Титан Master'],
+    desc: 'Крепче бланк (до 145 кг), дальше заброс и точнее контроль',
+    costs: [300, 900, 2500, 4800],
+    tiers: ['Бамбук Classic', 'Композит River', 'Карбон Pro', 'Титан Master', 'Арктик Экстра'],
+  },
+  line: {
+    title: 'Леска и плетёнка',
+    desc: 'Повышает запас прочности на разрыв и стойкость к рывкам',
+    costs: [140, 420, 1250],
+    tiers: ['Монофил 0.22 (4 кг)', 'Флюорокарбон (14 кг)', 'Плетёнка 8X (38 кг)', 'Кевлар-трос (125 кг)'],
   },
   reel: {
     title: 'Катушка',
-    desc: 'Плавный фрикцион и более быстрая подмотка',
+    desc: 'Плавный фрикцион, снижение перегрузки и быстрая подмотка',
     costs: [200, 600, 1800],
     tiers: ['Инерционная', 'Безынерционная 2500', 'Мультипликатор', 'Карбон-Фрикцион XT'],
   },
@@ -281,9 +332,21 @@ export const SHOP_CATALOG: Record<
   },
   sonar: {
     title: 'Эхолот',
-    desc: 'Показывает вес и точный вид рыбы до подсечки',
+    desc: 'Показывает глубину воды (м), вес, вид и шанс трофея (%)',
     costs: [350, 1100],
-    tiers: ['Визуально по силуэту', 'Базовый сонар (вес)', 'PRO-эхолот (вид + вес + редкость)'],
+    tiers: ['Визуально по силуэту', 'Базовый сонар (глубина + вес)', 'PRO-эхолот (глубина + вид + % трофея)'],
+  },
+  boat: {
+    title: 'Лодка у берега',
+    desc: 'Улучшает прибрежную лодку: бонус к шансу трофеев и клёву на глубине',
+    costs: [650, 1750, 3600],
+    tiers: ['Старая вёсельная', 'Кедровая шлюпка (+8% трофей)', 'Моторный катер (+16% трофей)', 'Рыболовный баркас (+28% трофей)'],
+  },
+  bag: {
+    title: 'Рюкзак и садок',
+    desc: 'Увеличивает вместимость садка для улова перед продажей Артуру',
+    costs: [180, 520, 1300],
+    tiers: ['Холщовый садок (6 рыб)', 'Термо-рюкзак (12 рыб)', 'Экспедиционный короб (20 рыб)', 'Трофейный садок (32 рыбы)'],
   },
 };
 
@@ -314,6 +377,8 @@ export const HOUSE_LEVELS = [
   },
 ] as const;
 
+export const PC_COOLDOWN_MS = 90_000;
+
 export const HOUSE_ITEMS: Array<{
   id: 'bed' | 'pc' | 'kitchen' | 'trophyWall' | 'tv';
   icon: string;
@@ -339,7 +404,7 @@ export const HOUSE_ITEMS: Array<{
     desc: 'Анализ погоды, карты косяков и публикация фото улова в клуб.',
     costs: [520, 1150, 2400],
     tierNames: ['Ноутбук рыбака', 'Игровой ПК с RGB', 'Pro-станция с двумя мониторами'],
-    bonusLabel: 'Прогноз клёва +35% и премии за фото',
+    bonusLabel: 'Прогноз клёва +35% и премии (КД 90с)',
   },
   {
     id: 'kitchen',
@@ -371,7 +436,7 @@ export const HOUSE_ITEMS: Array<{
 ];
 
 /** Graphics presets → concrete option values. «Своя» (custom) uses save.gfxCustom. */
-export const GFX_PRESETS: Record<'low' | 'medium' | 'high' | 'ultra', GfxSettings> = {
+export const GFX_PRESETS: Record<'low' | 'medium' | 'high' | 'ultra' | 'max', GfxSettings> = {
   low: {
     renderScale: 0.85,
     shadows: 'low',
@@ -418,11 +483,25 @@ export const GFX_PRESETS: Record<'low' | 'medium' | 'high' | 'ultra', GfxSetting
     renderScale: 1.5,
     shadows: 'high',
     waterReflections: 'planar',
-    reflectionRes: 384,
+    reflectionRes: 512,
     ao: 'high',
     aoIntensity: 0.9,
     vegetation: 1,
     bloom: 0.24,
+    aa: 'smaa',
+    grading: 'natural',
+    exposure: 1,
+    saturation: 1,
+  },
+  max: {
+    renderScale: 1.65,
+    shadows: 'high',
+    waterReflections: 'planar',
+    reflectionRes: 768,
+    ao: 'high',
+    aoIntensity: 1.05,
+    vegetation: 1,
+    bloom: 0.28,
     aa: 'smaa',
     grading: 'natural',
     exposure: 1,
@@ -453,19 +532,30 @@ export const DEFAULT_SAVE: SaveState = {
   money: 220,
   xp: 0,
   rod: 0,
+  line: 0,
   reel: 0,
   bait: 0,
   float: 0,
   sonar: 0,
+  boat: 0,
+  bag: 0,
   caught: {},
+  fishBag: [],
+  activeChum: 'chum',
   inv: {
     bread: 2,
     burger: 1,
+    stew: 0,
     steak: 0,
+    grilledFish: 0,
     water: 2,
+    tea: 1,
     coffee: 1,
     energy: 0,
     chum: 2,
+    chumCarp: 0,
+    chumPredator: 0,
+    chumBottom: 0,
   },
   hunger: 82,
   thirst: 80,
@@ -479,6 +569,8 @@ export const DEFAULT_SAVE: SaveState = {
   gfx: { ...GFX_PRESETS.medium },
   gfxCustom: null,
   fpsLimit: 60,
+  auto60Fps: false,
+  showPerfMonitor: false,
   godRays: true,
   bloom: true,
   silentMode: false,
@@ -498,6 +590,7 @@ export const DEFAULT_SAVE: SaveState = {
       tv: 0,
     },
     pcForecastBoost: 0,
+    pcLastUsedAt: 0,
   },
 };
 

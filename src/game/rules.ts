@@ -1,11 +1,15 @@
 import {
+  BAG_CAP,
+  BOAT_BONUS,
   DEFAULT_SAVE,
   FOODS,
   GFX_PRESETS,
   HOUSE_ITEMS,
   HOUSE_LEVELS,
+  LINE_CAP,
   LOCATIONS,
   MOBILE_BALANCED_GFX,
+  PC_COOLDOWN_MS,
   QUESTS,
   ROD_CAP,
   SEASON_MUL,
@@ -13,6 +17,7 @@ import {
 } from './data';
 import type {
   CameraView,
+  CaughtBasketItem,
   ControlMode,
   FoodId,
   FpsLimit,
@@ -85,6 +90,16 @@ export function computeRodCounterBonus(
   return 0;
 }
 
+export function getMaxLineCapacity(rodTier: number, lineTier = 0): number {
+  const rodCap = ROD_CAP[rodTier] ?? ROD_CAP[0];
+  const lineCap = LINE_CAP[lineTier] ?? LINE_CAP[0];
+  return Math.round(Math.max(rodCap, rodCap * 0.65 + lineCap * 0.6));
+}
+
+export function getFishBagCapacity(bagTier: number): number {
+  return BAG_CAP[bagTier] ?? BAG_CAP[0];
+}
+
 export interface FightStepInput {
   dt: number;
   tension: number;
@@ -93,6 +108,7 @@ export interface FightStepInput {
   castDist: number;
   fishWeight: number;
   rodTier: number;
+  lineTier?: number;
   reelTier: number;
   reeling: boolean;
   pulling: boolean;
@@ -116,7 +132,7 @@ export interface FightStepOutput {
 
 export function stepFightPhysics(input: FightStepInput): FightStepOutput {
   const dt = Math.min(0.05, Math.max(0.001, input.dt));
-  const cap = ROD_CAP[input.rodTier] ?? ROD_CAP[0];
+  const cap = getMaxLineCapacity(input.rodTier, input.lineTier ?? 0);
   const weightRatio = Math.min(1.25, input.fishWeight / Math.max(1, cap));
   const counterBonus = computeRodCounterBonus(input.rodLean, input.fishPullDir);
   const staminaScale = 0.45 + 0.55 * Math.max(0, Math.min(1, input.fishStamina));
@@ -124,7 +140,8 @@ export function stepFightPhysics(input: FightStepInput): FightStepOutput {
   const jumpTension = input.isJumping ? (input.reeling ? 0.46 : 0.14) : 0;
   const pullTension = input.pulling ? (0.18 + 0.36 * weightRatio) * staminaScale : 0;
   const reelTension = input.reeling ? (input.isJumping ? 0.52 : 0.42) : 0.04;
-  const counterRelief = counterBonus * 0.22;
+  const dragRelief = Math.min(0.09, input.reelTier * 0.025);
+  const counterRelief = counterBonus * 0.22 + (input.pulling ? dragRelief : 0);
 
   const targetTension = Math.max(
     0.02,
@@ -142,9 +159,9 @@ export function stepFightPhysics(input: FightStepInput): FightStepOutput {
   }
 
   let lineDist = input.lineDist;
-  const fatigueBoost = 1 + (1 - fishStamina) * 0.65;
+  const fatigueBoost = 1 + (1 - fishStamina) * 0.7;
   if (input.reeling && !input.isJumping) {
-    const pullResist = input.pulling ? 0.42 : 1;
+    const pullResist = input.pulling ? 0.34 : 1.05;
     lineDist -=
       3.5 *
       (1 + input.reelTier * 0.32) *
@@ -154,7 +171,7 @@ export function stepFightPhysics(input: FightStepInput): FightStepOutput {
       (1 + counterBonus * 0.35) *
       dt;
   } else if (input.pulling) {
-    lineDist += dt * (0.7 + weightRatio * 1.15) * staminaScale * (1 - counterBonus * 0.45);
+    lineDist += dt * (0.75 + weightRatio * 1.15) * staminaScale * (1 - counterBonus * 0.45);
   }
   lineDist = Math.min(lineDist, input.castDist + 4);
 
@@ -266,7 +283,7 @@ export function getQualityProfile(quality: GfxQuality, ptEnabled = false): Quali
       godRaysAllowed: true,
       vignetteOpacity: 0.34,
       aaEnabled: true,
-      label: 'Максимум (2048px PBR · 4096 тени · только мощные ПК)',
+      label: 'Максимум (2048px PBR · 768px RT)',
     };
   }
   if (quality === 'ultra') {
@@ -285,7 +302,7 @@ export function getQualityProfile(quality: GfxQuality, ptEnabled = false): Quali
       godRaysAllowed: true,
       vignetteOpacity: 0.34,
       aaEnabled: true,
-      label: 'Ультра (1024px PBR · 1536px RT)',
+      label: 'Ультра (1024px PBR · 512px RT)',
     };
   }
   return {
@@ -358,6 +375,8 @@ export function computeFishWeights(params: {
   hour: number;
   weatherIdx: number;
   chumBoost: number;
+  chumKind?: FoodId;
+  boatTier?: number;
   inHotspot: boolean;
 }): number[] {
   const loc = LOCATIONS[params.locIdx] ?? LOCATIONS[0];
@@ -366,6 +385,8 @@ export function computeFishWeights(params: {
     Math.max(0, (params.dist - 6) / (22 + params.rodTier * 8))
   );
   const seasonMul = SEASON_MUL[params.seasonIdx] ?? SEASON_MUL[1];
+  const boatTrophyBonus = BOAT_BONUS[params.boatTier ?? 0] ?? 0;
+  const chumGroup = params.chumBoost > 0 ? FOODS[params.chumKind ?? 'chum']?.chumGroup ?? 'all' : null;
 
   return SPECIES.map((sp) => {
     if (params.rodTier < sp.min) return 0;
@@ -377,7 +398,22 @@ export function computeFishWeights(params: {
       (loc.mul[sp.n] ?? 1) *
       (seasonMul[sp.n] ?? 1);
     if ((params.chumBoost > 0 || params.inHotspot) && sp.rar >= 2) {
-      weight *= 1.6;
+      weight *= 1.6 + boatTrophyBonus;
+    } else if (boatTrophyBonus > 0 && sp.rar >= 3) {
+      weight *= 1 + boatTrophyBonus;
+    }
+    if (chumGroup === 'carp' && (sp.n === 'Карп' || sp.n === 'Окунь')) {
+      weight *= 2.35;
+    } else if (
+      chumGroup === 'predator' &&
+      (sp.n === 'Щука' || sp.n === 'Форель' || sp.n === 'Лосось' || sp.n === 'Тунец')
+    ) {
+      weight *= 2.35;
+    } else if (
+      chumGroup === 'bottom' &&
+      (sp.n === 'Сом' || sp.n === 'Камбала' || sp.n === 'Палтус')
+    ) {
+      weight *= 2.45;
     }
     return weight;
   });
@@ -417,17 +453,30 @@ export function computeReleaseXp(weight: number, streak: number): number {
   return Math.round((15 + weight * 8) * comboMul);
 }
 
+export interface NeedDecayOpts {
+  sprinting?: boolean;
+  fighting?: boolean;
+  swimming?: boolean;
+  regenBoost?: boolean;
+}
+
 export function applyNeedDecay(
   state: Pick<SaveState, 'hunger' | 'thirst' | 'energy'>,
   seasonIdx: number,
-  nearCampfire = false
+  nearCampfire = false,
+  opts?: NeedDecayOpts
 ): { hunger: number; thirst: number; energy: number } {
   const thirstMul = seasonIdx === 1 ? 1.32 : 1;
   const hungerMul = seasonIdx === 3 ? 1.32 : 1;
-  const energyDelta = nearCampfire ? 0.12 : -0.4;
+  const activityMul =
+    (opts?.sprinting ? 1.95 : 1) *
+    (opts?.fighting ? 2.15 : 1) *
+    (opts?.swimming ? 2.35 : 1);
+  const regenDelta = opts?.regenBoost ? 0.45 : 0;
+  const energyDelta = (nearCampfire ? 0.12 : -0.4 * (opts?.fighting ? 1.65 : opts?.swimming ? 1.55 : 1)) + regenDelta;
   return {
-    hunger: Math.max(0, state.hunger - 0.45 * hungerMul),
-    thirst: Math.max(0, state.thirst - 0.58 * thirstMul),
+    hunger: Math.max(0, state.hunger - 0.45 * hungerMul * activityMul),
+    thirst: Math.max(0, state.thirst - 0.58 * thirstMul * activityMul),
     energy: Math.min(100, Math.max(0, state.energy + energyDelta)),
   };
 }
@@ -435,14 +484,15 @@ export function applyNeedDecay(
 export function consumeFoodItem(
   state: SaveState,
   foodId: FoodId
-): { next: SaveState; consumed: boolean } {
+): { next: SaveState; consumed: boolean; buffSec: number } {
   const item = FOODS[foodId];
   const currentCount = state.inv[foodId] || 0;
   if (!item || item.isChum || currentCount <= 0) {
-    return { next: state, consumed: false };
+    return { next: state, consumed: false, buffSec: 0 };
   }
   return {
     consumed: true,
+    buffSec: item.buffSec ?? 0,
     next: {
       ...state,
       inv: {
@@ -453,6 +503,90 @@ export function consumeFoodItem(
       thirst: Math.min(100, Math.max(0, state.thirst + item.t)),
       energy: Math.min(100, Math.max(0, state.energy + item.e)),
     },
+  };
+}
+
+export function getFishBagTotalValue(fishBag: CaughtBasketItem[]): number {
+  let sum = 0;
+  for (const item of fishBag) {
+    sum += item.sellPrice || 0;
+  }
+  return sum;
+}
+
+export function sellAllFishBasket(state: SaveState): {
+  next: SaveState;
+  count: number;
+  earned: number;
+} {
+  if (!state.fishBag.length) {
+    return { next: state, count: 0, earned: 0 };
+  }
+  const earned = getFishBagTotalValue(state.fishBag);
+  return {
+    count: state.fishBag.length,
+    earned,
+    next: {
+      ...state,
+      money: state.money + earned,
+      fishBag: [],
+    },
+  };
+}
+
+export function sellSingleFishFromBasket(
+  state: SaveState,
+  fishId: string
+): { next: SaveState; sold: CaughtBasketItem | null } {
+  const idx = state.fishBag.findIndex((f) => f.id === fishId);
+  if (idx < 0) return { next: state, sold: null };
+  const sold = state.fishBag[idx];
+  const nextBag = state.fishBag.slice();
+  nextBag.splice(idx, 1);
+  return {
+    sold,
+    next: {
+      ...state,
+      money: state.money + sold.sellPrice,
+      fishBag: nextBag,
+    },
+  };
+}
+
+export function cookFishAtCampfire(state: SaveState): {
+  next: SaveState;
+  cooked: boolean;
+  usedFromBag: boolean;
+  reason?: string;
+} {
+  if (state.fishBag.length > 0) {
+    // Use the lightest non-record fish (or lightest overall) from the basket
+    let pickIdx = 0;
+    for (let i = 1; i < state.fishBag.length; i++) {
+      if (state.fishBag[i].weight < state.fishBag[pickIdx].weight) {
+        pickIdx = i;
+      }
+    }
+    const nextBag = state.fishBag.slice();
+    nextBag.splice(pickIdx, 1);
+    return {
+      cooked: true,
+      usedFromBag: true,
+      next: {
+        ...state,
+        fishBag: nextBag,
+        inv: {
+          ...state.inv,
+          grilledFish: (state.inv.grilledFish || 0) + 1,
+        },
+      },
+    };
+  }
+  return {
+    cooked: false,
+    usedFromBag: false,
+    next: state,
+    reason: 'В садке нет рыбы! Поймай рыбу и положи в садок, чтобы пожарить на костре.',
   };
 }
 
@@ -575,6 +709,56 @@ export function buyHouseFurniture(
   };
 }
 
+export function getPcCooldownRemainingSec(house: HouseState, nowMs = Date.now()): number {
+  const last = typeof house.pcLastUsedAt === 'number' && Number.isFinite(house.pcLastUsedAt) ? house.pcLastUsedAt : 0;
+  if (last <= 0 || last > nowMs + 5000) {
+    return last > nowMs + 5000 ? Math.ceil(PC_COOLDOWN_MS / 1000) : 0;
+  }
+  const remainingMs = Math.max(0, last + PC_COOLDOWN_MS - nowMs);
+  return Math.ceil(remainingMs / 1000);
+}
+
+export function tryUseHousePc(
+  state: SaveState,
+  nowMs = Date.now()
+): { next: SaveState; used: boolean; bonus: number; cooldownSec: number; reason?: string } {
+  const pcTier = state.house.items.pc || 0;
+  if (pcTier <= 0) {
+    return {
+      next: state,
+      used: false,
+      bonus: 0,
+      cooldownSec: 0,
+      reason: 'Сначала купите Компьютер (ПК) в интерьер!',
+    };
+  }
+  const cooldownSec = getPcCooldownRemainingSec(state.house, nowMs);
+  if (cooldownSec > 0) {
+    return {
+      next: state,
+      used: false,
+      bonus: 0,
+      cooldownSec,
+      reason: `⏳ Компьютер занят анализом! Подождите ${cooldownSec} сек.`,
+    };
+  }
+  const bonus = 35 + pcTier * 25;
+  return {
+    used: true,
+    bonus,
+    cooldownSec: Math.ceil(PC_COOLDOWN_MS / 1000),
+    next: {
+      ...state,
+      money: state.money + bonus,
+      house: {
+        ...state.house,
+        pcForecastBoost: 120,
+        pcLastUsedAt: nowMs,
+      },
+    },
+  };
+}
+
 export function resolveControlScheme(
   mode: ControlMode,
   viewportWidth: number,
@@ -608,37 +792,39 @@ function pushOutOfRect(
 }
 
 export function outdoorGroundHeight(x: number, z: number): number {
-  if (z < 7.25 && Math.abs(x) <= 2.15) return 0.82;
-  if (z < 8.4 && Math.abs(x) <= 2.35) {
-    const t = Math.max(0, Math.min(1, (z - 7.25) / 1.15));
-    return 0.82 * (1 - t) + 0.44 * t;
+  if (z < 7.6 && Math.abs(x) <= 1.55) return 0.82;
+  if (z < 8.6 && Math.abs(x) <= 1.75) {
+    const t = Math.max(0, Math.min(1, (z - 7.6) / 1.0));
+    return 0.82 * (1 - t) + 0.45 * t;
   }
-  return 0.44 + Math.max(0, (z - 8.4) * 0.018);
+  return 0.45 + Math.max(0, (z - 8.6) * 0.018);
 }
 
 export function clampOutdoorPosition(
   x: number,
   z: number
 ): { x: number; z: number; onPier: boolean } {
-  if (z < 7.2) {
+  // Strictly keep pier walking inside the wooden plank deck & between rope railings (never over water!)
+  if (z < 7.85) {
     return {
-      x: Math.max(-1.72, Math.min(1.72, x)),
-      z: Math.max(-2.75, z),
+      x: Math.max(-1.24, Math.min(1.24, x)),
+      z: Math.max(1.2, z),
       onPier: true,
     };
   }
   let cx = Math.max(-14.2, Math.min(14.2, x));
-  let cz = Math.max(7.2, Math.min(15.6, z));
+  let cz = Math.max(7.85, Math.min(15.6, z));
 
-  // Keep shore clear of Shop kiosk (-6.8, 9.5) and Cabin (-12.0, 12.8) and Tent (10.2, 11.4)
-  ({ x: cx, z: cz } = pushOutOfRect(cx, cz, -8.5, -5.0, 7.6, 11.1));
+  // Keep shore clear of Shop kiosk (-6.8, 9.4), Cabin (-12.2, 13.3), Tent (10.2, 11.4), Campfire (8.6, 9.5)
+  ({ x: cx, z: cz } = pushOutOfRect(cx, cz, -8.5, -5.0, 7.85, 11.1));
   ({ x: cx, z: cz } = pushOutOfRect(cx, cz, -14.5, -9.8, 10.6, 15.8));
   ({ x: cx, z: cz } = pushOutOfRect(cx, cz, 8.7, 12.6, 9.8, 13.6));
+  ({ x: cx, z: cz } = pushOutOfRect(cx, cz, 7.65, 9.55, 8.55, 10.45));
 
   return {
     x: cx,
     z: cz,
-    onPier: cz <= 8.25,
+    onPier: cz <= 8.25 && Math.abs(cx) <= 1.35,
   };
 }
 
@@ -652,6 +838,114 @@ export function clampHousePosition(x: number, z: number): { x: number; z: number
   ({ x: cx, z: cz } = pushOutOfRect(cx, cz, -5.3, -3.35, -1.25, 1.05));
   ({ x: cx, z: cz } = pushOutOfRect(cx, cz, 2.9, 5.3, -2.55, -0.15));
   return { x: cx, z: cz };
+}
+
+export function clampShopPosition(x: number, z: number): { x: number; z: number } {
+  let cx = Math.max(-6.8, Math.min(6.8, x));
+  let cz = Math.max(-4.9, Math.min(6.05, z));
+  // Keep clear of main counter (-3.55..3.55, -2.65..-0.55), side barrels, fridge (5.2..7.2, -4.1..-1.8), fireplace (-6.7..-3.7, -6.5..-4.2)
+  ({ x: cx, z: cz } = pushOutOfRect(cx, cz, -3.55, 3.55, -2.65, -0.55));
+  ({ x: cx, z: cz } = pushOutOfRect(cx, cz, -4.75, -3.1, -2.4, -1.05));
+  ({ x: cx, z: cz } = pushOutOfRect(cx, cz, 3.1, 4.75, -2.4, -1.05));
+  ({ x: cx, z: cz } = pushOutOfRect(cx, cz, 5.15, 7.25, -4.15, -1.75));
+  ({ x: cx, z: cz } = pushOutOfRect(cx, cz, -6.7, -3.7, -6.5, -4.2));
+  // Display racks inside shop hall: left rod rack (-4.8..-3.5, 1.1..2.5), right reel table (2.9..4.3, 0.8..2.2), gear stand (-5.3..-3.9, 3.1..4.5)
+  ({ x: cx, z: cz } = pushOutOfRect(cx, cz, -4.85, -3.45, 1.15, 2.45));
+  ({ x: cx, z: cz } = pushOutOfRect(cx, cz, 2.95, 4.35, 0.85, 2.2));
+  ({ x: cx, z: cz } = pushOutOfRect(cx, cz, -5.3, -3.9, 3.1, 4.5));
+  return { x: cx, z: cz };
+}
+
+export function findShopInteractable(
+  relX: number,
+  relZ: number,
+  fishBagCount: number,
+  fishBagValue: number
+): InteractablePrompt | null {
+  const candidates: Array<{
+    id: InteractablePrompt['id'];
+    x: number;
+    z: number;
+    r: number;
+    title: string;
+    subtitle: string;
+  }> = [
+    {
+      id: 'shop_counter',
+      x: 0,
+      z: 0.15,
+      r: 2.25,
+      title: fishBagCount > 0 ? `Прилавок Артура · Продать улов (${fishBagValue} ₽)` : 'Прилавок Артура',
+      subtitle:
+        fishBagCount > 0
+          ? `Сдать ${fishBagCount} рыб или открыть общий каталог`
+          : 'Пообщаться с Артуром и открыть витрину',
+    },
+    {
+      id: 'shop_rods',
+      x: -3.2,
+      z: 1.8,
+      r: 2.0,
+      title: 'Стенд: Удилища и Лески',
+      subtitle: 'Подобрать прочный бланк и плетёнку',
+    },
+    {
+      id: 'shop_reels',
+      x: 2.6,
+      z: 1.5,
+      r: 2.0,
+      title: 'Витрина: Катушки и Эхолоты',
+      subtitle: 'Фрикционные катушки и глубокомеры',
+    },
+    {
+      id: 'shop_food',
+      x: 4.7,
+      z: -1.1,
+      r: 2.35,
+      title: 'Холодильник: Еда и Прикормка',
+      subtitle: 'Термос с чаем, тушёнка, вода и прикормка',
+    },
+    {
+      id: 'shop_gear',
+      x: -3.5,
+      z: 3.8,
+      r: 2.0,
+      title: 'Угол туриста: Лодка, Рюкзак, Поплавки',
+      subtitle: 'Вместительный садок, лодка и снасти',
+    },
+    {
+      id: 'shop_exit',
+      x: 0,
+      z: 5.75,
+      r: 1.65,
+      title: 'Выйти на берег',
+      subtitle: 'Вернуться к озеру и причалу',
+    },
+  ];
+  let best: InteractablePrompt | null = null;
+  let bestDist = Infinity;
+  for (const c of candidates) {
+    const d = Math.hypot(relX - c.x, relZ - c.z);
+    if (d <= c.r && d < bestDist) {
+      bestDist = d;
+      best = { id: c.id, title: c.title, subtitle: c.subtitle, keyHint: 'E' };
+    }
+  }
+  return best;
+}
+
+export function canEnterWaterFromShore(x: number, z: number, seasonIdx: number): boolean {
+  if (seasonIdx === 3) return false;
+  return Math.abs(x) > 1.75 && z >= 7.5 && z <= 8.55;
+}
+
+export function clampSwimPosition(x: number, z: number): { x: number; z: number; exitedWater: boolean } {
+  let cx = Math.max(-17.5, Math.min(17.5, x));
+  let cz = Math.max(-16.5, Math.min(8.35, z));
+  // Keep clear of the pier wooden support footprint when swimming beside it
+  ({ x: cx, z: cz } = pushOutOfRect(cx, cz, -1.65, 1.65, 0.75, 7.95));
+  const exitedWater = cz >= 8.12 && Math.abs(cx) > 1.75;
+  return { x: cx, z: cz, exitedWater };
 }
 
 export function findNearestInteractable(
@@ -808,7 +1102,14 @@ export function sanitizeGfxSettings(raw: unknown, fallback: GfxSettings): GfxSet
   const r = (raw && typeof raw === 'object' ? raw : {}) as Partial<Record<keyof GfxSettings, unknown>>;
   const pick = <T extends string>(v: unknown, allowed: readonly T[], fb: T): T =>
     typeof v === 'string' && (allowed as readonly string[]).includes(v) ? (v as T) : fb;
-  const res = r.reflectionRes === 320 || r.reflectionRes === 384 || r.reflectionRes === 256 ? r.reflectionRes : fallback.reflectionRes;
+  const res =
+    r.reflectionRes === 256 ||
+    r.reflectionRes === 320 ||
+    r.reflectionRes === 384 ||
+    r.reflectionRes === 512 ||
+    r.reflectionRes === 768
+      ? r.reflectionRes
+      : fallback.reflectionRes;
   return {
     renderScale: clampNum(r.renderScale, 0.7, 1.75, fallback.renderScale),
     shadows: pick(r.shadows, ['off', 'low', 'medium', 'high'] as const, fallback.shadows),
@@ -828,7 +1129,6 @@ export function sanitizeGfxSettings(raw: unknown, fallback: GfxSettings): GfxSet
 /** Option values a quality id stands for (custom → the player's own saved set). */
 export function gfxSettingsForQuality(quality: GfxQuality, custom: GfxSettings | null, current: GfxSettings): GfxSettings {
   if (quality === 'custom') return { ...(custom ?? current) };
-  if (quality === 'max') return { ...GFX_PRESETS.ultra };
   return { ...GFX_PRESETS[quality] };
 }
 
@@ -845,10 +1145,13 @@ export function loadSaveState(): SaveState {
         : 'rt';
     const rawQuality = parsed.gfxQuality as string | undefined;
     const validQuality: GfxQuality =
-      rawQuality === 'low' || rawQuality === 'medium' || rawQuality === 'high' || rawQuality === 'ultra' || rawQuality === 'custom'
+      rawQuality === 'low' ||
+      rawQuality === 'medium' ||
+      rawQuality === 'high' ||
+      rawQuality === 'ultra' ||
+      rawQuality === 'max' ||
+      rawQuality === 'custom'
         ? rawQuality
-        : rawQuality === 'max'
-        ? 'ultra' // legacy «Максимум» preset
         : 'medium';
     const presetBase: GfxSettings = validQuality === 'custom' ? DEFAULT_SAVE.gfx : GFX_PRESETS[validQuality];
     const validGfxSettings = sanitizeGfxSettings(parsed.gfx, presetBase);
@@ -864,14 +1167,40 @@ export function loadSaveState(): SaveState {
         ? parsed.cameraView
         : 'first';
     const parsedHouse = parsed.house as Partial<HouseState> | undefined;
+    const rawBag = Array.isArray(parsed.fishBag) ? parsed.fishBag : [];
+    const fishBag: CaughtBasketItem[] = rawBag
+      .filter(
+        (x): x is CaughtBasketItem =>
+          Boolean(x) &&
+          typeof x.id === 'string' &&
+          typeof x.speciesIdx === 'number' &&
+          typeof x.weight === 'number' &&
+          typeof x.sellPrice === 'number'
+      )
+      .slice(0, 40);
+    const validChum: FoodId =
+      parsed.activeChum === 'chum' ||
+      parsed.activeChum === 'chumCarp' ||
+      parsed.activeChum === 'chumPredator' ||
+      parsed.activeChum === 'chumBottom'
+        ? parsed.activeChum
+        : 'chum';
+
     return {
       ...DEFAULT_SAVE,
       ...parsed,
+      line: clampNum(parsed.line, 0, LINE_CAP.length - 1, 0),
+      boat: clampNum(parsed.boat, 0, BOAT_BONUS.length - 1, 0),
+      bag: clampNum(parsed.bag, 0, BAG_CAP.length - 1, 0),
+      fishBag,
+      activeChum: validChum,
       gfxMode: validGfx,
       gfxQuality: validQuality,
       gfx: validGfxSettings,
       gfxCustom: validGfxCustom,
       fpsLimit: sanitizeFpsLimit(parsed.fpsLimit),
+      auto60Fps: typeof parsed.auto60Fps === 'boolean' ? parsed.auto60Fps : isMobileDevice(),
+      showPerfMonitor: typeof parsed.showPerfMonitor === 'boolean' ? parsed.showPerfMonitor : false,
       controlMode: validControl,
       cameraView: validCamera,
       godRays: typeof parsed.godRays === 'boolean' ? parsed.godRays : true,
@@ -885,6 +1214,10 @@ export function loadSaveState(): SaveState {
       house: {
         level: typeof parsedHouse?.level === 'number' ? Math.max(0, Math.min(3, parsedHouse.level)) : 0,
         pcForecastBoost: typeof parsedHouse?.pcForecastBoost === 'number' ? Math.max(0, parsedHouse.pcForecastBoost) : 0,
+        pcLastUsedAt:
+          typeof parsedHouse?.pcLastUsedAt === 'number' && Number.isFinite(parsedHouse.pcLastUsedAt)
+            ? Math.max(0, Math.min(Date.now(), parsedHouse.pcLastUsedAt))
+            : 0,
         items: {
           ...DEFAULT_SAVE.house.items,
           ...(parsedHouse?.items ?? {}),
@@ -905,6 +1238,7 @@ function freshSave(): SaveState {
     save.gfxQuality = 'custom';
     save.gfx = { ...MOBILE_BALANCED_GFX };
     save.gfxCustom = { ...MOBILE_BALANCED_GFX };
+    save.auto60Fps = true;
   }
   return save;
 }

@@ -14,7 +14,6 @@ export type FightStage = 'reel' | 'jump';
 
 export type GraphicsPreset = 'off' | 'rt' | 'pt';
 
-/** 'max' is a legacy id (old saves); it is migrated to 'ultra' on load and never offered in the UI. */
 export type GfxQuality = 'low' | 'medium' | 'high' | 'ultra' | 'max' | 'custom';
 
 export type ShadowQuality = 'off' | 'low' | 'medium' | 'high'; // off / 512 / 1024 / 2048
@@ -32,8 +31,8 @@ export interface GfxSettings {
   renderScale: number;
   shadows: ShadowQuality;
   waterReflections: WaterReflectionMode;
-  /** planar reflection render-target side in px (256 Medium · 320 High · 384 Ultra) */
-  reflectionRes: 256 | 320 | 384;
+  /** planar reflection render-target side in px (256 Medium · 320 High · 512 Ultra · 768 Max) */
+  reflectionRes: 256 | 320 | 384 | 512 | 768;
   ao: AoMode;
   /** N8AO intensity 0.0 – 1.5 */
   aoIntensity: number;
@@ -61,7 +60,13 @@ export type InteractableId =
   | 'house_pc'
   | 'house_bed'
   | 'house_kitchen'
-  | 'house_tv';
+  | 'house_tv'
+  | 'shop_counter'
+  | 'shop_rods'
+  | 'shop_reels'
+  | 'shop_food'
+  | 'shop_gear'
+  | 'shop_exit';
 
 export interface InteractablePrompt {
   id: InteractableId;
@@ -77,7 +82,16 @@ export interface InspectFishState {
   fromCatch: boolean;
 }
 
-export type ShopCategory = 'rod' | 'reel' | 'bait' | 'float' | 'sonar' | 'food';
+export type ShopCategory =
+  | 'rod'
+  | 'line'
+  | 'reel'
+  | 'bait'
+  | 'float'
+  | 'sonar'
+  | 'boat'
+  | 'bag'
+  | 'food';
 
 export type HouseItemId = 'bed' | 'pc' | 'kitchen' | 'trophyWall' | 'tv';
 
@@ -85,31 +99,52 @@ export type FoodId =
   | 'bread'
   | 'burger'
   | 'steak'
+  | 'stew'
+  | 'grilledFish'
   | 'water'
+  | 'tea'
   | 'coffee'
   | 'energy'
-  | 'chum';
+  | 'chum'
+  | 'chumCarp'
+  | 'chumPredator'
+  | 'chumBottom';
 
 export interface CatchRecord {
   n: number;
   rec: number;
 }
 
+export interface CaughtBasketItem {
+  id: string;
+  speciesIdx: number;
+  weight: number;
+  locIdx: number;
+  isRecord: boolean;
+  sellPrice: number;
+}
+
 export interface HouseState {
   level: number;
   items: Record<HouseItemId, number>;
   pcForecastBoost: number;
+  pcLastUsedAt: number;
 }
 
 export interface SaveState {
   money: number;
   xp: number;
   rod: number;
+  line: number;
   reel: number;
   bait: number;
   float: number;
   sonar: number;
+  boat: number;
+  bag: number;
   caught: Record<string, CatchRecord>;
+  fishBag: CaughtBasketItem[];
+  activeChum: FoodId;
   inv: Record<FoodId, number>;
   hunger: number;
   thirst: number;
@@ -126,6 +161,10 @@ export interface SaveState {
   gfxCustom: GfxSettings | null;
   /** frame limiter; independent of the quality presets, so switching a preset never resets it */
   fpsLimit: FpsLimit;
+  /** automatically disables heavy passes (N8AO -> GodRays -> SMAA) if 2s avg FPS < 50 */
+  auto60Fps: boolean;
+  /** displays compact FPS, frame time (ms) and Draw Calls overlay */
+  showPerfMonitor: boolean;
   godRays: boolean;
   bloom: boolean;
   silentMode: boolean;
@@ -161,6 +200,8 @@ export interface FoodItem {
   c: number;
   d: string;
   isChum?: boolean;
+  chumGroup?: 'all' | 'carp' | 'predator' | 'bottom';
+  buffSec?: number;
 }
 
 export interface LocationDef {
@@ -239,6 +280,18 @@ export interface HudSnapshot {
   windStrength: number;
   inShop: boolean;
   inHouse: boolean;
+  isSwimming: boolean;
+  isDiving: boolean;
+  canSwimToggle: boolean;
+  oxygen: number;
+  tiredDebuff: boolean;
+  staminaRegenBoost: number;
+  fishBagCount: number;
+  fishBagMax: number;
+  fishBagTotalValue: number;
+  activeChum: FoodId;
+  depthMeters: number;
+  bigFishChance: number;
   shopTab: ShopCategory;
   chumBoost: number;
   inHotspot: boolean;
@@ -263,4 +316,10 @@ export interface HudSnapshot {
   notifications: Array<{ id: number; icon: string; title: string; body: string }>;
   incomingCall: { caller: string; line: string } | null;
   toast: string | null;
+  perfStats: {
+    fps: number;
+    frameMs: number;
+    drawCalls: number;
+    autoDowngradeLevel: number;
+  };
 }
