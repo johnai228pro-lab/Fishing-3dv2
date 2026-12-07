@@ -38,6 +38,18 @@ const INITIAL_HUD: HudSnapshot = {
   windStrength: 0.12,
   inShop: false,
   inHouse: false,
+  isSwimming: false,
+  isDiving: false,
+  canSwimToggle: false,
+  oxygen: 100,
+  tiredDebuff: false,
+  staminaRegenBoost: 0,
+  fishBagCount: 0,
+  fishBagMax: 6,
+  fishBagTotalValue: 0,
+  activeChum: 'chum',
+  depthMeters: 2.2,
+  bigFishChance: 0.12,
   shopTab: 'rod',
   chumBoost: 0,
   inHotspot: false,
@@ -51,6 +63,12 @@ const INITIAL_HUD: HudSnapshot = {
   notifications: [],
   incomingCall: null,
   toast: null,
+  perfStats: {
+    fps: 60,
+    frameMs: 16.7,
+    drawCalls: 0,
+    autoDowngradeLevel: 0,
+  },
 };
 
 export default function App() {
@@ -63,6 +81,8 @@ export default function App() {
   const [activeModal, setActiveModal] = useState<'map' | 'col' | 'bag' | 'phone' | 'tent' | 'gfx' | null>(null);
   const [settingsTab, setSettingsTab] = useState<'gfx' | 'controls'>('gfx');
   const [houseExpandSignal, setHouseExpandSignal] = useState(0);
+  const [shopExpandSignal, setShopExpandSignal] = useState(0);
+  const [shopFocusCounterSignal, setShopFocusCounterSignal] = useState(0);
   const [viewportWidth, setViewportWidth] = useState<number>(() => window.innerWidth);
   const [hasTouch, setHasTouch] = useState<boolean>(
     () => 'ontouchstart' in window || navigator.maxTouchPoints > 0
@@ -151,8 +171,19 @@ export default function App() {
         }
       }
       if (e.code === 'Space' && !e.repeat) {
-        e.preventDefault();
-        engine.castPress();
+        if (hudRef.current.isSwimming) {
+          e.preventDefault();
+          engine.setDiveInput(true);
+        } else if (!hudRef.current.inShop && !hudRef.current.inHouse) {
+          e.preventDefault();
+          engine.castPress();
+        }
+      }
+      if (e.code === 'KeyC' && !e.repeat && hudRef.current.isSwimming) {
+        engine.setDiveInput(true);
+      }
+      if (e.code === 'KeyF' && !e.repeat && document.body.dataset.state === 'playing') {
+        engine.toggleSwimEntry();
       }
       if (e.code === 'KeyR' && !e.repeat) {
         engine.twitchLure();
@@ -167,6 +198,10 @@ export default function App() {
         const res = engine.interact();
         if (res === 'tent') setActiveModal('tent');
         if (res === 'house_tv') setHouseExpandSignal((n) => n + 1);
+        if (res === 'shop_counter') setShopFocusCounterSignal((n) => n + 1);
+        if (res === 'shop_rods' || res === 'shop_reels' || res === 'shop_food' || res === 'shop_gear' || res === 'shop') {
+          setShopExpandSignal((n) => n + 1);
+        }
       }
 
       if (hudRef.current.phase === 'fight') {
@@ -196,7 +231,14 @@ export default function App() {
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === 'Space') {
-        engine.castRelease();
+        if (hudRef.current.isSwimming) {
+          engine.setDiveInput(false);
+        } else {
+          engine.castRelease();
+        }
+      }
+      if (e.code === 'KeyC') {
+        engine.setDiveInput(false);
       }
       if (heldKeys.delete(e.code)) {
         syncWalkKeys();
@@ -206,6 +248,7 @@ export default function App() {
       dragPos = null;
       heldKeys.clear();
       syncWalkKeys();
+      engine.setDiveInput(false);
       engine.castRelease();
     };
 
@@ -237,6 +280,10 @@ export default function App() {
     const res = engineRef.current?.interact();
     if (res === 'tent') setActiveModal('tent');
     if (res === 'house_tv') setHouseExpandSignal((n) => n + 1);
+    if (res === 'shop_counter') setShopFocusCounterSignal((n) => n + 1);
+    if (res === 'shop_rods' || res === 'shop_reels' || res === 'shop_food' || res === 'shop_gear' || res === 'shop') {
+      setShopExpandSignal((n) => n + 1);
+    }
   };
 
   return (
@@ -272,6 +319,22 @@ export default function App() {
         style={{
           background: 'radial-gradient(circle, transparent 30%, rgba(0,0,0,0.9) 95%)',
           opacity: currentSave.energy < 20 ? (1 - currentSave.energy / 20) * 0.8 : 0,
+        }}
+      />
+      {/* Hunger / Thirst Fatigue Edge Overlay */}
+      <div
+        className="fixed inset-0 pointer-events-none z-[1] transition-opacity duration-500"
+        style={{
+          background: 'radial-gradient(circle at 50% 50%, transparent 55%, rgba(190,32,52,0.42) 100%)',
+          opacity: hud.tiredDebuff && !hud.inShop && !hud.inHouse ? 0.85 : 0,
+        }}
+      />
+      {/* Underwater Diving Vignette */}
+      <div
+        className="fixed inset-0 pointer-events-none z-[1] transition-opacity duration-300"
+        style={{
+          background: 'radial-gradient(circle at 50% 45%, rgba(14,116,144,0.18) 25%, rgba(6,44,68,0.68) 100%)',
+          opacity: hud.isDiving ? 1 : 0,
         }}
       />
       {/* Rain Lens Drops */}
@@ -334,6 +397,7 @@ export default function App() {
           onOpenMap={() => setActiveModal('map')}
           onOpenShop={() => {
             setActiveModal(null);
+            setShopExpandSignal((n) => n + 1);
             engineRef.current?.enterShop();
           }}
           onOpenHouse={() => {
@@ -353,6 +417,9 @@ export default function App() {
           onSwatMosquito={() => engineRef.current?.swatMosquito()}
           onMoveStick={(x, y, sprint) => engineRef.current?.setMoveInput(x, y, sprint)}
           onInteract={triggerInteract}
+          onEatFood={(id) => engineRef.current?.eatFood(id)}
+          onToggleSwim={() => engineRef.current?.toggleSwimEntry()}
+          onSetDive={(active) => engineRef.current?.setDiveInput(active)}
         />
       )}
 
@@ -372,9 +439,14 @@ export default function App() {
         <ShopPanel
           save={currentSave}
           hud={hud}
+          expandSignal={shopExpandSignal}
+          focusCounterSignal={shopFocusCounterSignal}
           onSelectTab={(t) => engineRef.current?.setShopTab(t)}
           onBuyGear={(cat) => engineRef.current?.buyGear(cat)}
           onBuyFood={(id) => engineRef.current?.buyFood(id)}
+          onSellAllFish={() => engineRef.current?.sellAllFish()}
+          onSellFishItem={(id) => engineRef.current?.sellFishItem(id)}
+          onToggleCamera={() => engineRef.current?.toggleCameraView()}
           onExitShop={() => engineRef.current?.exitShop()}
         />
       )}
@@ -401,6 +473,7 @@ export default function App() {
           save={currentSave}
           hud={hud}
           onTentRest={(mode) => engineRef.current?.tentRest(mode)}
+          onCookFish={() => engineRef.current?.cookCampfireFish()}
           onClose={() => setActiveModal(null)}
         />
       )}
@@ -413,6 +486,8 @@ export default function App() {
           onSelectGfxMode={(mode) => engineRef.current?.setGraphicsPreset(mode)}
           onSelectGfxQuality={(q) => engineRef.current?.setGraphicsQuality(q)}
           onToggleGodRays={() => engineRef.current?.toggleGodRays()}
+          onToggleAuto60Fps={() => engineRef.current?.toggleAuto60Fps()}
+          onTogglePerfMonitor={() => engineRef.current?.togglePerfMonitor()}
           onChangeGfx={(patch) => engineRef.current?.setGraphicsSettings(patch)}
           onChangeFpsLimit={(limit) => engineRef.current?.setFpsLimit(limit)}
           onSelectControlMode={(m) => engineRef.current?.setControlMode(m)}
@@ -438,6 +513,8 @@ export default function App() {
         onToggleSilentMode={() => engineRef.current?.toggleSilentMode()}
         onTriggerBossCall={() => engineRef.current?.triggerTestCall()}
         onResolveCatch={(action) => engineRef.current?.resolveCatch(action)}
+        onSelectChum={(id) => engineRef.current?.selectChum(id)}
+        onUseChum={(id) => engineRef.current?.useChum(id)}
         onInspectFish={(spIdx, w, fromCatch) => engineRef.current?.openFishInspect(spIdx, w, fromCatch)}
         onDismissNotification={(id) => engineRef.current?.dismissNotification(id)}
         onClearCall={() => engineRef.current?.clearCall()}
