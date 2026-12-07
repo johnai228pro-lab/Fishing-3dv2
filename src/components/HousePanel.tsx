@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { HOUSE_ITEMS, HOUSE_LEVELS } from '../game/data';
-import { computeHouseBonuses } from '../game/rules';
+import { computeHouseBonuses, getPcCooldownRemainingSec } from '../game/rules';
 import type { HouseItemId, HudSnapshot, SaveState } from '../game/types';
 
 interface HousePanelProps {
@@ -29,10 +29,19 @@ export const HousePanel: React.FC<HousePanelProps> = ({
   onExitHouse,
 }) => {
   const [collapsed, setCollapsed] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
     if (expandSignal > 0) setCollapsed(false);
   }, [expandSignal]);
+
+  const pcCooldownSec = getPcCooldownRemainingSec(save.house, nowMs);
+
+  useEffect(() => {
+    if (pcCooldownSec <= 0) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 500);
+    return () => window.clearInterval(id);
+  }, [pcCooldownSec, save.house.pcLastUsedAt]);
 
   const levelDef = HOUSE_LEVELS[save.house.level] ?? HOUSE_LEVELS[0];
   const nextLevelDef = HOUSE_LEVELS[save.house.level + 1];
@@ -99,6 +108,7 @@ export const HousePanel: React.FC<HousePanelProps> = ({
               {save.house.pcForecastBoost > 0
                 ? ` · 💻 Клёв +28% (${Math.ceil(save.house.pcForecastBoost)}с)`
                 : ''}
+              {pcCooldownSec > 0 ? ` · ⏳ ПК КД ${pcCooldownSec}с` : ''}
             </p>
           </div>
 
@@ -122,10 +132,18 @@ export const HousePanel: React.FC<HousePanelProps> = ({
               <button
                 type="button"
                 data-testid="house-use-pc"
-                onClick={onUsePc}
-                className="rounded-xl bg-sky-500/25 hover:bg-sky-500/40 border border-sky-400/50 px-2.5 py-1.5 min-h-[36px] text-xs font-extrabold text-sky-100 cursor-pointer"
+                disabled={pcCooldownSec > 0}
+                onClick={() => {
+                  setNowMs(Date.now());
+                  onUsePc();
+                }}
+                className={`rounded-xl border px-2.5 py-1.5 min-h-[36px] text-xs font-extrabold tabular-nums ${
+                  pcCooldownSec > 0
+                    ? 'bg-white/8 border-white/10 text-slate-400 cursor-not-allowed'
+                    : 'bg-sky-500/25 hover:bg-sky-500/40 border-sky-400/50 text-sky-100 cursor-pointer'
+                }`}
               >
-                💻 ПК
+                {pcCooldownSec > 0 ? `⏳ ПК ${pcCooldownSec}с` : '💻 ПК'}
               </button>
             )}
             {save.house.items.kitchen > 0 && (

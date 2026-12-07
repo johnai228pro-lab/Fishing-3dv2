@@ -19,6 +19,8 @@ interface GraphicsModalProps {
   onSelectGfxMode: (mode: GraphicsPreset) => void;
   onSelectGfxQuality: (q: GfxQuality) => void;
   onToggleGodRays: () => void;
+  onToggleAuto60Fps: () => void;
+  onTogglePerfMonitor: () => void;
   /** live-applies individual options (no scene reload); switches the preset to «Своя» */
   onChangeGfx: (patch: Partial<GfxSettings>) => void;
   /** frame limiter (saved to localStorage with the profile); does not touch the quality preset */
@@ -36,9 +38,10 @@ const MODES: Array<{ id: GraphicsPreset; label: string; desc: string }> = [
 
 const QUALITIES: Array<{ id: GfxQuality; label: string; desc: string }> = [
   { id: 'low', label: 'Низкая', desc: '0.85x · тени 512 · без AO · макс. FPS' },
-  { id: 'medium', label: 'Средняя', desc: '1.15x · планарные отражения 256 · FXAA' },
+  { id: 'medium', label: 'Средняя', desc: '1.0x моб / 1.15x · отражения 256 · FXAA' },
   { id: 'high', label: 'Высокая', desc: '1.25x · тени 2048 · контактные тени' },
-  { id: 'ultra', label: 'Ультра', desc: '1.5x · N8AO · SMAA · отражения 384' },
+  { id: 'ultra', label: 'Ультра', desc: '1.5x · N8AO · SMAA · отражения 512' },
+  { id: 'max', label: 'Максимум', desc: '1.65x · N8AO · SMAA · отражения 768' },
   { id: 'custom', label: 'Своя', desc: 'Ваши ползунки ниже' },
 ];
 
@@ -59,6 +62,13 @@ const REFLECTION_OPTIONS: Array<{ id: WaterReflectionMode; label: string }> = [
   { id: 'basic', label: 'Базовые блики' },
   { id: 'sky', label: 'Отражение неба' },
   { id: 'planar', label: 'Реальные планарные отражения' },
+];
+
+const REFLECTION_RES_OPTIONS: Array<{ id: '256' | '320' | '512' | '768'; label: string }> = [
+  { id: '256', label: '256×256' },
+  { id: '320', label: '320×320' },
+  { id: '512', label: '512×512' },
+  { id: '768', label: '768×768' },
 ];
 
 const AO_OPTIONS: Array<{ id: AoMode; label: string }> = [
@@ -159,6 +169,8 @@ export const GraphicsModal: React.FC<GraphicsModalProps> = ({
   onSelectGfxMode,
   onSelectGfxQuality,
   onToggleGodRays,
+  onToggleAuto60Fps,
+  onTogglePerfMonitor,
   onChangeGfx,
   onChangeFpsLimit,
   onSelectControlMode,
@@ -228,9 +240,9 @@ export const GraphicsModal: React.FC<GraphicsModalProps> = ({
           <div className="space-y-3.5 sm:space-y-4">
             <div>
               <div className="text-xs font-bold text-slate-300 mb-1.5">Пресет качества</div>
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                 {QUALITIES.map((q) => {
-                  const active = save.gfxQuality === q.id || (q.id === 'ultra' && save.gfxQuality === 'max');
+                  const active = save.gfxQuality === q.id;
                   return (
                     <button
                       key={q.id}
@@ -250,24 +262,60 @@ export const GraphicsModal: React.FC<GraphicsModalProps> = ({
                 })}
               </div>
               <p className="text-[10px] text-slate-500 mt-1.5">
-                Любой ползунок ниже применяется сразу, без перезагрузки сцены, и сохраняется в профиле «Своя».
+                На «Ультра» и «Максимум» на смартфонах снимаются лимиты Render Scale и отражений воды. Любой ползунок ниже применяется сразу в профиль «Своя».
               </p>
             </div>
 
-            <section className="rounded-xl bg-white/5 border border-white/10 p-3 space-y-3">
-              <div className="text-xs font-extrabold text-emerald-300">⏱️ Ограничение FPS</div>
+            <section className="rounded-xl bg-white/5 border border-white/10 p-3 space-y-2.5">
+              <div className="text-xs font-extrabold text-emerald-300">⏱️ FPS и адаптивная оптимизация</div>
               <Segmented
-                label="Частота кадров"
+                label="Ограничение частоты кадров"
                 testId="gfx-fps-limit"
                 value={String(save.fpsLimit)}
                 options={FPS_OPTIONS.map((o) => ({ id: o.id, label: o.label }))}
                 cols="grid-cols-1 sm:grid-cols-3"
                 onChange={(v) => onChangeFpsLimit(v === '30' ? 30 : v === '0' ? 0 : 60)}
               />
-              <p className="text-[10px] text-slate-500 leading-snug">
-                60 FPS снижает нагрев и нагрузку на видеокарту; 30 FPS заметно продлевает работу от батареи. «Без лимита» имеет смысл
-                только на мониторах 120+ Гц.
-              </p>
+              <button
+                type="button"
+                data-testid="toggle-auto-60fps"
+                onClick={onToggleAuto60Fps}
+                className="w-full flex items-center justify-between rounded-xl bg-black/25 hover:bg-black/35 border border-white/10 px-3 py-2 min-h-[44px] text-left cursor-pointer"
+              >
+                <div className="pr-2">
+                  <div className="text-xs font-extrabold text-white">⚡ Авто-удержание 60 FPS</div>
+                  <div className="text-[10px] text-slate-400 leading-snug">
+                    При падении ниже 50 FPS на лету отключает N8AO → God Rays → SMAA
+                  </div>
+                </div>
+                <span
+                  className={`rounded-lg px-2.5 py-1 text-[11px] font-extrabold shrink-0 ${
+                    save.auto60Fps ? 'bg-emerald-400 text-slate-950' : 'bg-white/10 text-slate-400'
+                  }`}
+                >
+                  {save.auto60Fps ? 'ВКЛ' : 'ВЫКЛ'}
+                </span>
+              </button>
+              <button
+                type="button"
+                data-testid="toggle-perf-monitor"
+                onClick={onTogglePerfMonitor}
+                className="w-full flex items-center justify-between rounded-xl bg-black/25 hover:bg-black/35 border border-white/10 px-3 py-2 min-h-[44px] text-left cursor-pointer"
+              >
+                <div className="pr-2">
+                  <div className="text-xs font-extrabold text-white">📊 Счётчик FPS и GPU</div>
+                  <div className="text-[10px] text-slate-400 leading-snug">
+                    Компактный оверлей: FPS, время кадра (ms) и Draw Calls
+                  </div>
+                </div>
+                <span
+                  className={`rounded-lg px-2.5 py-1 text-[11px] font-extrabold shrink-0 ${
+                    save.showPerfMonitor ? 'bg-sky-400 text-slate-950' : 'bg-white/10 text-slate-400'
+                  }`}
+                >
+                  {save.showPerfMonitor ? 'ВКЛ' : 'ВЫКЛ'}
+                </span>
+              </button>
             </section>
 
             <section className="rounded-xl bg-white/5 border border-white/10 p-3 space-y-3">
@@ -319,6 +367,14 @@ export const GraphicsModal: React.FC<GraphicsModalProps> = ({
                 options={REFLECTION_OPTIONS}
                 cols="grid-cols-1 sm:grid-cols-3"
                 onChange={(v) => onChangeGfx({ waterReflections: v })}
+              />
+              <Segmented
+                label="Разрешение отражений воды"
+                testId="gfx-reflection-res"
+                value={String(g.reflectionRes === 384 ? 512 : g.reflectionRes)}
+                options={REFLECTION_RES_OPTIONS}
+                cols="grid-cols-2 sm:grid-cols-4"
+                onChange={(v) => onChangeGfx({ reflectionRes: Number(v) as GfxSettings['reflectionRes'] })}
               />
               <Segmented
                 label="Контактные тени (N8AO)"

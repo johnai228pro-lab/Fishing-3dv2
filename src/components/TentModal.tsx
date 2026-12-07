@@ -5,6 +5,7 @@ interface TentModalProps {
   save: SaveState;
   hud: HudSnapshot;
   onTentRest: (mode: 'nap' | 'sleep' | 'warm' | 'quiet') => void;
+  onCookFish: () => void;
   onClose: () => void;
 }
 
@@ -12,6 +13,7 @@ export const TentModal: React.FC<TentModalProps> = ({
   save,
   hud,
   onTentRest,
+  onCookFish,
   onClose,
 }) => {
   const hourStr = `${String(Math.floor(hud.hour)).padStart(2, '0')}:${String(
@@ -96,6 +98,28 @@ export const TentModal: React.FC<TentModalProps> = ({
               <div className="text-xs text-slate-300">Кружка горячего чая из котелка</div>
             </div>
             <span className="text-xs font-extrabold text-amber-300 shrink-0">+20% сил</span>
+          </button>
+
+          <button
+            type="button"
+            data-tent-action="cook"
+            disabled={save.fishBag.length === 0}
+            onClick={onCookFish}
+            className={`w-full flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left ${
+              save.fishBag.length > 0
+                ? 'bg-orange-500/20 hover:bg-orange-500/30 border-orange-400/45 cursor-pointer'
+                : 'bg-white/5 border-white/10 opacity-55 cursor-default'
+            }`}
+          >
+            <div>
+              <div className="text-sm font-extrabold text-white">🐟 Пожарить улов на углях</div>
+              <div className="text-xs text-slate-300">
+                1 рыба из садка → жареная рыба (+58 сытость, реген сил)
+              </div>
+            </div>
+            <span className="text-xs font-extrabold text-orange-300 shrink-0 tabular-nums">
+              {save.fishBag.length > 0 ? `В садке: ${save.fishBag.length}` : 'Пусто'}
+            </span>
           </button>
 
           <button

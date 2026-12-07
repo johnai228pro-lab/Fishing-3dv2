@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { LOCATIONS, QUESTS, WEATHER_MODES } from '../game/data';
+import { FOODS, LOCATIONS, QUESTS, WEATHER_MODES } from '../game/data';
 import { getComboMultiplier, getLevel } from '../game/rules';
-import type { GraphicsPreset, HudSnapshot, SaveState } from '../game/types';
+import type { FoodId, GraphicsPreset, HudSnapshot, SaveState } from '../game/types';
 import { MobileControls } from './MobileControls';
 
 interface GameHudProps {
@@ -31,7 +31,12 @@ interface GameHudProps {
   onSwatMosquito: () => void;
   onMoveStick: (x: number, y: number, sprint: boolean) => void;
   onInteract: () => void;
+  onEatFood: (id: FoodId) => void;
+  onToggleSwim: () => void;
+  onSetDive: (active: boolean) => void;
 }
+
+const QUICK_CONSUMABLES: FoodId[] = ['water', 'tea', 'bread', 'grilledFish', 'stew', 'burger'];
 
 export const GameHud: React.FC<GameHudProps> = ({
   save,
@@ -60,6 +65,9 @@ export const GameHud: React.FC<GameHudProps> = ({
   onSwatMosquito,
   onMoveStick,
   onInteract,
+  onEatFood,
+  onToggleSwim,
+  onSetDive,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -73,7 +81,9 @@ export const GameHud: React.FC<GameHudProps> = ({
   const comboMul = getComboMultiplier(save.streak);
   const currentLoc = LOCATIONS[save.loc] ?? LOCATIONS[0];
   const qualityTag =
-    save.gfxQuality === 'ultra' || save.gfxQuality === 'max'
+    save.gfxQuality === 'max'
+      ? 'Макс.'
+      : save.gfxQuality === 'ultra'
       ? 'Ультра'
       : save.gfxQuality === 'high'
       ? 'Высок.'
@@ -87,10 +97,10 @@ export const GameHud: React.FC<GameHudProps> = ({
     hud.fightStage === 'jump'
       ? '💥 СВЕЧА! Отпусти подмотку!'
       : hud.fishPullDir === -1
-      ? '⬅️ Рывок влево — жми [D] вправо ➡️'
+      ? '⚡ Рывок влево — отводи [D] ➡️'
       : hud.fishPullDir === 1
-      ? '⬅️ Жми [A] влево — рывок вправо ➡️'
-      : `Вываживай ровно · осталось ${Math.max(0, hud.lineDistance).toFixed(1)} м`;
+      ? '⬅️ Отводи [A] — рывок вправо ⚡'
+      : `✅ Передышка — ТЯНИ! · ${Math.max(0, hud.lineDistance).toFixed(1)} м`;
 
   const mainBtnText =
     hud.phase === 'fight'
@@ -162,27 +172,48 @@ export const GameHud: React.FC<GameHudProps> = ({
         </div>
 
         {!hud.inShop && !hud.inHouse && (
-          <div className="flex items-center justify-between gap-2 pointer-events-auto">
-            <button
-              type="button"
-              onClick={onOpenBag}
-              aria-label="Припасы и состояние"
-              className="flex items-center gap-1.5 rounded-lg bg-[#091420]/88 border border-white/15 px-2 py-0.5 text-[10px] font-bold shrink-0 cursor-pointer"
-            >
-              <span className={save.hunger < 25 ? 'text-rose-400' : 'text-amber-300'}>
-                🍔{Math.round(save.hunger)}
-              </span>
-              <span className={save.thirst < 25 ? 'text-rose-400' : 'text-sky-300'}>
-                💧{Math.round(save.thirst)}
-              </span>
-              <span className={save.energy < 25 ? 'text-rose-400' : 'text-violet-300'}>
-                😴{Math.round(save.energy)}
-              </span>
-            </button>
-            <div className="text-[10px] font-semibold text-amber-200 truncate drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]">
-              🎯 {quest.t} ({Math.min(save.questProg, quest.need)}/{quest.need})
-              {hud.noiseLevel > 0.22 ? ` · 🤫 ${Math.round(hud.noiseLevel * 100)}%` : ''}
+          <div className="flex flex-col gap-1 pointer-events-auto">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={onOpenBag}
+                aria-label="Припасы и состояние"
+                className={`flex items-center gap-1.5 rounded-lg bg-[#091420]/90 border px-2 py-0.5 text-[10px] font-bold shrink-0 cursor-pointer tabular-nums ${
+                  hud.tiredDebuff ? 'border-rose-400/80' : 'border-white/15'
+                }`}
+              >
+                <span className={save.hunger < 25 ? 'text-rose-400' : 'text-amber-300'}>
+                  🍔{Math.round(save.hunger)}%
+                </span>
+                <span className={save.thirst < 25 ? 'text-rose-400' : 'text-sky-300'}>
+                  💧{Math.round(save.thirst)}%
+                </span>
+                <span className={save.energy < 25 ? 'text-rose-400' : 'text-violet-300'}>
+                  😴{Math.round(save.energy)}%
+                </span>
+                {hud.staminaRegenBoost > 0 && (
+                  <span className="text-emerald-300">⚡{Math.ceil(hud.staminaRegenBoost)}с</span>
+                )}
+              </button>
+              <div className="text-[10px] font-semibold text-amber-200 truncate drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)] tabular-nums">
+                🧺{hud.fishBagCount}/{hud.fishBagMax} · 🎯 {Math.min(save.questProg, quest.need)}/{quest.need}
+                {hud.isSwimming ? ` · 🫧${Math.round(hud.oxygen)}%` : ''}
+              </div>
             </div>
+            {(hud.tiredDebuff || hud.isSwimming) && (
+              <div className="flex items-center gap-1.5 text-[10px] font-extrabold">
+                {hud.tiredDebuff && (
+                  <span className="rounded-md bg-rose-500/90 text-white px-2 py-0.5">
+                    ⚠️ Усталость: поешь или попей!
+                  </span>
+                )}
+                {hud.isSwimming && (
+                  <span className="rounded-md bg-cyan-500/85 text-slate-950 px-2 py-0.5 tabular-nums">
+                    🫧 Кислород {Math.round(hud.oxygen)}%
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -383,31 +414,85 @@ export const GameHud: React.FC<GameHudProps> = ({
                   type="button"
                   onClick={onOpenBag}
                   aria-label="Открыть припасы и состояние рыбака"
-                  className="flex items-center gap-3 rounded-xl bg-[#091420]/90 border border-white/15 px-3 py-1.5 w-fit cursor-pointer hover:border-white/30"
+                  className={`flex items-center gap-2.5 rounded-xl bg-[#091420]/90 border px-3 py-1.5 w-fit cursor-pointer hover:border-white/30 tabular-nums ${
+                    hud.tiredDebuff ? 'border-rose-400/80' : 'border-white/15'
+                  }`}
                 >
                   <span className={`flex items-center gap-1 text-xs font-bold ${save.hunger < 25 ? 'text-rose-400' : 'text-amber-300'}`}>
                     🍔
                     <span className="w-10 h-1.5 rounded bg-white/15 overflow-hidden block">
                       <span className="block h-full bg-amber-400" style={{ width: `${Math.round(save.hunger)}%` }} />
                     </span>
+                    <span className="text-[11px]">{Math.round(save.hunger)}%</span>
                   </span>
                   <span className={`flex items-center gap-1 text-xs font-bold ${save.thirst < 25 ? 'text-rose-400' : 'text-sky-300'}`}>
                     💧
                     <span className="w-10 h-1.5 rounded bg-white/15 overflow-hidden block">
                       <span className="block h-full bg-sky-400" style={{ width: `${Math.round(save.thirst)}%` }} />
                     </span>
+                    <span className="text-[11px]">{Math.round(save.thirst)}%</span>
                   </span>
                   <span className={`flex items-center gap-1 text-xs font-bold ${save.energy < 25 ? 'text-rose-400' : 'text-violet-300'}`}>
                     😴
                     <span className="w-10 h-1.5 rounded bg-white/15 overflow-hidden block">
                       <span className="block h-full bg-violet-400" style={{ width: `${Math.round(save.energy)}%` }} />
                     </span>
+                    <span className="text-[11px]">{Math.round(save.energy)}%</span>
                   </span>
                 </button>
+
+                <span className="rounded-xl bg-[#091420]/90 border border-emerald-400/35 px-2.5 py-1 text-[11px] font-extrabold text-emerald-200 tabular-nums">
+                  🧺 {hud.fishBagCount}/{hud.fishBagMax} · ~{hud.fishBagTotalValue} ₽
+                </span>
 
                 <span className="hidden md:inline-block rounded-xl bg-[#091420]/85 border border-white/12 px-2.5 py-1 text-[11px] font-bold text-sky-200">
                   📍 {currentLoc.n}
                 </span>
+
+                {save.sonar > 0 && (
+                  <span className="hidden lg:inline-block rounded-xl bg-[#091420]/85 border border-cyan-400/30 px-2.5 py-1 text-[11px] font-bold text-cyan-200 tabular-nums">
+                    📡 {hud.depthMeters.toFixed(1)} м{save.sonar >= 2 ? ` · Трофей ${Math.round(hud.bigFishChance * 100)}%` : ''}
+                  </span>
+                )}
+              </div>
+
+              {/* Quick Food & Drink Bar + Status Alerts */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {QUICK_CONSUMABLES.filter((id) => (save.inv[id] || 0) > 0)
+                  .slice(0, 4)
+                  .map((id) => {
+                    const item = FOODS[id];
+                    const icon = item.n.split(' ')[0];
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => onEatFood(id)}
+                        title={`${item.n} (${item.d})`}
+                        className="rounded-lg bg-[#091420]/88 hover:bg-[#13263a] border border-white/15 px-2 py-1 text-[11px] font-bold text-slate-100 cursor-pointer tabular-nums"
+                      >
+                        {icon} {save.inv[id]}
+                      </button>
+                    );
+                  })}
+
+                {hud.staminaRegenBoost > 0 && (
+                  <span className="rounded-lg bg-emerald-500/20 border border-emerald-400/45 px-2 py-0.5 text-[11px] font-extrabold text-emerald-200 tabular-nums">
+                    ⚡ Реген +{Math.ceil(hud.staminaRegenBoost)}с
+                  </span>
+                )}
+
+                {hud.tiredDebuff && (
+                  <span className="rounded-lg bg-rose-500/85 border border-rose-300 px-2 py-0.5 text-[11px] font-extrabold text-white">
+                    ⚠️ Голод/жажда &lt;25% — усталость!
+                  </span>
+                )}
+
+                {hud.isSwimming && (
+                  <span className="rounded-lg bg-cyan-500/85 border border-cyan-200 px-2.5 py-0.5 text-[11px] font-extrabold text-slate-950 tabular-nums">
+                    🫧 Кислород: {Math.round(hud.oxygen)}%
+                  </span>
+                )}
               </div>
 
               <div className="text-xs font-semibold text-amber-200/95 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)] px-1 max-w-[92vw] truncate">
@@ -519,6 +604,31 @@ export const GameHud: React.FC<GameHudProps> = ({
         )}
       </div>
 
+      {/* Compact FPS & GPU Performance Monitor */}
+      {save.showPerfMonitor && (
+        <div
+          data-testid="perf-monitor-overlay"
+          className="fixed right-2.5 top-[72px] sm:top-auto sm:bottom-3.5 sm:left-3.5 sm:right-auto z-10 pointer-events-none rounded-xl bg-[#07111c]/90 border border-white/15 px-2.5 py-1.5 shadow-lg font-mono text-[11px] font-bold tabular-nums flex items-center gap-2.5 text-slate-200"
+        >
+          <span
+            className={
+              hud.perfStats.fps >= 52
+                ? 'text-emerald-300'
+                : hud.perfStats.fps >= 36
+                ? 'text-amber-300'
+                : 'text-rose-400'
+            }
+          >
+            {hud.perfStats.fps} FPS
+          </span>
+          <span className="text-slate-400">{hud.perfStats.frameMs.toFixed(1)} ms</span>
+          <span className="text-sky-300">{hud.perfStats.drawCalls} DC</span>
+          {hud.perfStats.autoDowngradeLevel > 0 && (
+            <span className="text-amber-300">⚡-{hud.perfStats.autoDowngradeLevel}</span>
+          )}
+        </div>
+      )}
+
       {/* Mosquito Distraction */}
       {hud.mosquitoVisible && !hud.inShop && !hud.inHouse && (
         <button
@@ -533,7 +643,13 @@ export const GameHud: React.FC<GameHudProps> = ({
 
       {/* Tension Bar during Fight */}
       {hud.phase === 'fight' && (
-        <div className="fixed right-3 sm:right-4 top-1/4 sm:top-1/3 h-[30vh] w-4 sm:w-5 rounded-full bg-[#091420]/92 border border-white/20 overflow-hidden z-10 pointer-events-none shadow-lg">
+        <div
+          className={`fixed right-3 sm:right-4 top-1/4 sm:top-1/3 h-[30vh] w-4 sm:w-5 rounded-full bg-[#091420]/92 border overflow-hidden z-10 pointer-events-none shadow-lg ${
+            hud.tension > 0.84
+              ? 'border-rose-400 shadow-[0_0_16px_rgba(244,63,94,0.75)]'
+              : 'border-white/20'
+          }`}
+        >
           <div className="absolute inset-x-0 bottom-[28%] h-[56%] bg-emerald-400/25" />
           <div
             className="absolute inset-x-0 bottom-0 rounded-full transition-all duration-75"
@@ -555,10 +671,15 @@ export const GameHud: React.FC<GameHudProps> = ({
             className={`w-full rounded-xl border px-3 py-1.5 text-center shadow-lg ${
               hud.fightStage === 'jump'
                 ? 'bg-rose-500/90 border-rose-300 text-white'
+                : hud.tension > 0.84
+                ? 'bg-[#2a0e16]/95 border-rose-400/80 text-white'
                 : 'bg-[#091420]/90 border-white/15 text-white'
             }`}
           >
-            <div className="text-xs font-extrabold">{fightPrompt}</div>
+            <div className="text-xs font-extrabold">
+              {hud.tension > 0.84 && hud.fightStage !== 'jump' ? '🔥 ОПАСНОЕ НАТЯЖЕНИЕ · ' : ''}
+              {fightPrompt}
+            </div>
             <div className="mt-1.5 flex items-center gap-2 text-[11px] font-bold text-slate-300 tabular-nums">
               <span>Сила рыбы</span>
               <div className="flex-1 h-2 rounded-full bg-white/15 overflow-hidden">
@@ -570,6 +691,9 @@ export const GameHud: React.FC<GameHudProps> = ({
                   }}
                 />
               </div>
+              {hud.fishStamina < 0.35 && (
+                <span className="text-[10px] font-extrabold text-emerald-300">Устала</span>
+              )}
               <span>{Math.round(hud.fishStamina * 100)}%</span>
             </div>
           </div>
@@ -584,11 +708,11 @@ export const GameHud: React.FC<GameHudProps> = ({
         </div>
       )}
 
-      {/* PC Bottom Action Dock & Proximity Interactables */}
-      {!isMobileScheme && !hud.inShop && (
+      {/* PC Bottom Action Dock & Proximity Interactables (shore, house, and walkable shop) */}
+      {!isMobileScheme && (
         <div
           className={`fixed inset-x-0 ${
-            hud.inHouse ? 'bottom-56' : 'bottom-0 pb-5'
+            hud.inHouse ? 'bottom-56' : hud.inShop ? 'bottom-56' : 'bottom-0 pb-5'
           } z-10 px-4 flex flex-col items-center gap-2 pointer-events-none`}
         >
           {hud.nearInteractable && (
@@ -612,139 +736,182 @@ export const GameHud: React.FC<GameHudProps> = ({
             </button>
           )}
 
-          {!hud.inHouse && (
-            <>
-              {hud.sneezeTimer > 0 && (
-                <button
-                  type="button"
-                  data-testid="suppress-sneeze-btn"
-                  onClick={onSuppressSneeze}
-                  className="pointer-events-auto rounded-full bg-amber-400 hover:bg-amber-300 border-2 border-white px-4 py-2 text-xs sm:text-sm font-extrabold text-slate-950 shadow-2xl cursor-pointer animate-bounce"
-                >
-                  🤧 ЗАДЕРЖАТЬ ЧИХ [Q] · {hud.sneezeTimer.toFixed(1)}с
-                </button>
-              )}
-
-              {hud.radarText && (hud.phase === 'wait' || hud.phase === 'nibble' || hud.phase === 'bite') && (
-                <div
-                  className="rounded-xl bg-[#081622]/92 border border-sky-400/40 px-3.5 py-1.5 text-xs font-bold shadow-lg"
-                  style={{ color: hud.radarColor }}
-                >
-                  {hud.radarText}
+          {!hud.inHouse && !hud.inShop && (
+            hud.isSwimming ? (
+              <div className="flex flex-col items-center gap-2">
+                <div className="rounded-xl bg-[#091420]/92 border border-cyan-300/45 px-3.5 py-1.5 text-xs font-bold text-cyan-100 shadow-lg">
+                  {hud.isDiving
+                    ? '🫧 Подводное погружение · Отпусти [Space/C], чтобы всплыть'
+                    : '🏊 Плавание · [WASD] плыть · [Space/C] нырнуть · [F] выйти на берег'}
                 </div>
-              )}
-
-              {hud.hint && (
-                <div
-                  className={`rounded-xl border px-3.5 py-1.5 text-xs sm:text-sm font-semibold text-center max-w-xl shadow ${
-                    hud.phase === 'bite'
-                      ? 'bg-rose-500/92 border-rose-300 text-white font-extrabold'
-                      : hud.phase === 'nibble'
-                      ? 'bg-amber-500/90 border-amber-300 text-slate-950 font-bold'
-                      : 'bg-[#091420]/90 border-white/15 text-slate-100'
-                  }`}
-                >
-                  {!hud.isOnPier && hud.phase === 'idle'
-                    ? '🚶 Прогулка по берегу · Подойди к лавке/дому/палатке [E] или вернись на пирс для заброса'
-                    : hud.hint}
-                </div>
-              )}
-
-              {hud.phase === 'charge' && (
-                <div className="flex items-center gap-2.5">
-                  <div className="w-60 sm:w-72 h-2.5 rounded-full bg-[#091420]/92 border border-white/20 overflow-hidden">
-                    <div
-                      className="h-full"
-                      style={{
-                        width: `${Math.round(hud.castPower * 100)}%`,
-                        background: 'linear-gradient(90deg, #44ff88, #ffdd44, #ff5544)',
-                      }}
-                    />
-                  </div>
-                  <span className="rounded-lg bg-[#091420]/92 border border-white/15 px-2 py-0.5 text-xs font-extrabold text-sky-300 tabular-nums">
-                    {hud.castPreviewDist.toFixed(0)} м
-                  </span>
-                </div>
-              )}
-
-              <div className="flex items-center gap-2 w-full max-w-md justify-center">
-                {(hud.phase === 'idle' || hud.phase === 'wait') && (
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={onUseChum}
-                    className="pointer-events-auto h-13 px-3 rounded-full border border-amber-300/45 bg-[#1b2416]/92 text-amber-200 text-xs font-extrabold whitespace-nowrap shadow-lg cursor-pointer hover:bg-[#24301c]"
-                  >
-                    🌾 {save.inv.chum || 0}
-                  </button>
-                )}
-
-                {hud.phase === 'wait' && (
-                  <button
-                    type="button"
-                    disabled={hud.twitchCooldown > 0}
-                    onClick={onTwitchLure}
-                    className={`pointer-events-auto h-13 px-3.5 rounded-full border text-xs font-extrabold whitespace-nowrap shadow-lg transition-colors ${
-                      hud.twitchCooldown > 0
-                        ? 'bg-[#0c1926]/80 border-white/10 text-slate-500 cursor-default'
-                        : 'bg-sky-500/25 border-sky-300/55 text-sky-100 hover:bg-sky-500/40 cursor-pointer'
+                    onPointerDown={() => onSetDive(true)}
+                    onPointerUp={() => onSetDive(false)}
+                    onPointerCancel={() => onSetDive(false)}
+                    className={`pointer-events-auto h-12 px-5 rounded-full font-display font-extrabold text-sm shadow-xl cursor-pointer ${
+                      hud.isDiving ? 'bg-cyan-300 text-slate-950' : 'bg-teal-400 hover:bg-teal-300 text-slate-950'
                     }`}
                   >
-                    🪝 Твич {hud.twitchCooldown > 0 ? `${hud.twitchCooldown.toFixed(1)}` : '[R]'}
+                    🫧 Нырять [Space/C]
                   </button>
-                )}
-
-                {hud.phase === 'fight' && (
                   <button
                     type="button"
-                    onClick={() => onLeanRod(-1)}
-                    aria-label="Отвести удилище влево"
-                    className="pointer-events-auto h-14 px-3.5 rounded-full border border-sky-300/45 bg-[#0a1c2e]/92 text-white text-sm font-extrabold shadow-lg cursor-pointer active:scale-95"
+                    onClick={onToggleSwim}
+                    className="pointer-events-auto h-12 px-4 rounded-full bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold text-xs shadow-xl cursor-pointer"
                   >
-                    ⬅️ A
+                    🏖️ На берег [F]
                   </button>
-                )}
-
-                <button
-                  type="button"
-                  onPointerDown={(e) => {
-                    e.currentTarget.setPointerCapture(e.pointerId);
-                    onCastPress();
-                  }}
-                  onPointerUp={onCastRelease}
-                  onPointerCancel={onCastRelease}
-                  className={`pointer-events-auto flex-1 max-w-[230px] h-14 rounded-full font-display font-extrabold text-base sm:text-lg shadow-xl cursor-pointer transition-transform active:scale-[0.98] ${
-                    hud.phase === 'bite'
-                      ? 'bg-amber-300 text-slate-950'
-                      : hud.phase === 'fight' && hud.fightStage === 'jump'
-                      ? 'bg-rose-400 text-slate-950'
-                      : !hud.isOnPier && hud.phase === 'idle'
-                      ? 'bg-slate-600 text-slate-200'
-                      : 'bg-sky-400 text-slate-950 hover:bg-sky-300'
-                  }`}
-                >
-                  {mainBtnText}
-                </button>
-
-                {hud.phase === 'fight' && (
-                  <button
-                    type="button"
-                    onClick={() => onLeanRod(1)}
-                    aria-label="Отвести удилище вправо"
-                    className="pointer-events-auto h-14 px-3.5 rounded-full border border-sky-300/45 bg-[#0a1c2e]/92 text-white text-sm font-extrabold shadow-lg cursor-pointer active:scale-95"
-                  >
-                    D ➡️
-                  </button>
-                )}
+                </div>
               </div>
-            </>
+            ) : (
+              <>
+                {hud.sneezeTimer > 0 && (
+                  <button
+                    type="button"
+                    data-testid="suppress-sneeze-btn"
+                    onClick={onSuppressSneeze}
+                    className="pointer-events-auto rounded-full bg-amber-400 hover:bg-amber-300 border-2 border-white px-4 py-2 text-xs sm:text-sm font-extrabold text-slate-950 shadow-2xl cursor-pointer animate-bounce"
+                  >
+                    🤧 ЗАДЕРЖАТЬ ЧИХ [Q] · {hud.sneezeTimer.toFixed(1)}с
+                  </button>
+                )}
+
+                {hud.radarText && (hud.phase === 'wait' || hud.phase === 'nibble' || hud.phase === 'bite') && (
+                  <div
+                    className="rounded-xl bg-[#081622]/92 border border-sky-400/40 px-3.5 py-1.5 text-xs font-bold shadow-lg"
+                    style={{ color: hud.radarColor }}
+                  >
+                    {hud.radarText}
+                  </div>
+                )}
+
+                {hud.hint && (
+                  <div
+                    className={`rounded-xl border px-3.5 py-1.5 text-xs sm:text-sm font-semibold text-center max-w-xl shadow ${
+                      hud.phase === 'bite'
+                        ? 'bg-rose-500/92 border-rose-300 text-white font-extrabold'
+                        : hud.phase === 'nibble'
+                        ? 'bg-amber-500/90 border-amber-300 text-slate-950 font-bold'
+                        : 'bg-[#091420]/90 border-white/15 text-slate-100'
+                    }`}
+                  >
+                    {!hud.isOnPier && hud.phase === 'idle'
+                      ? hud.canSwimToggle
+                        ? '🚶 Берег у кромки воды · Подойди к постройкам [E], нажми [F] чтобы поплавать, или вернись на пирс'
+                        : '🚶 Прогулка по берегу · Подойди к лавке/дому/палатке [E] или вернись на пирс для заброса'
+                      : hud.hint}
+                  </div>
+                )}
+
+                {hud.phase === 'charge' && (
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-60 sm:w-72 h-2.5 rounded-full bg-[#091420]/92 border border-white/20 overflow-hidden">
+                      <div
+                        className="h-full"
+                        style={{
+                          width: `${Math.round(hud.castPower * 100)}%`,
+                          background: 'linear-gradient(90deg, #44ff88, #ffdd44, #ff5544)',
+                        }}
+                      />
+                    </div>
+                    <span className="rounded-lg bg-[#091420]/92 border border-white/15 px-2 py-0.5 text-xs font-extrabold text-sky-300 tabular-nums">
+                      {hud.castPreviewDist.toFixed(0)} м
+                    </span>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-2 w-full max-w-lg justify-center">
+                  {hud.canSwimToggle && hud.phase === 'idle' && (
+                    <button
+                      type="button"
+                      onClick={onToggleSwim}
+                      className="pointer-events-auto h-13 px-3 rounded-full border border-cyan-300/55 bg-cyan-500/25 text-cyan-100 text-xs font-extrabold whitespace-nowrap shadow-lg cursor-pointer hover:bg-cyan-500/40"
+                    >
+                      🏊 Плыть [F]
+                    </button>
+                  )}
+
+                  {(hud.phase === 'idle' || hud.phase === 'wait') && (
+                    <button
+                      type="button"
+                      onClick={onUseChum}
+                      title={`${FOODS[hud.activeChum]?.n ?? 'Прикормка'} (сменить в 🎒)`}
+                      className="pointer-events-auto h-13 px-3 rounded-full border border-amber-300/45 bg-[#1b2416]/92 text-amber-200 text-xs font-extrabold whitespace-nowrap shadow-lg cursor-pointer hover:bg-[#24301c] tabular-nums"
+                    >
+                      🌾 {save.inv[hud.activeChum] || 0}
+                    </button>
+                  )}
+
+                  {hud.phase === 'wait' && (
+                    <button
+                      type="button"
+                      disabled={hud.twitchCooldown > 0}
+                      onClick={onTwitchLure}
+                      className={`pointer-events-auto h-13 px-3.5 rounded-full border text-xs font-extrabold whitespace-nowrap shadow-lg transition-colors ${
+                        hud.twitchCooldown > 0
+                          ? 'bg-[#0c1926]/80 border-white/10 text-slate-500 cursor-default'
+                          : 'bg-sky-500/25 border-sky-300/55 text-sky-100 hover:bg-sky-500/40 cursor-pointer'
+                      }`}
+                    >
+                      🪝 Твич {hud.twitchCooldown > 0 ? `${hud.twitchCooldown.toFixed(1)}` : '[R]'}
+                    </button>
+                  )}
+
+                  {hud.phase === 'fight' && (
+                    <button
+                      type="button"
+                      onClick={() => onLeanRod(-1)}
+                      aria-label="Отвести удилище влево"
+                      className="pointer-events-auto h-14 px-3.5 rounded-full border border-sky-300/45 bg-[#0a1c2e]/92 text-white text-sm font-extrabold shadow-lg cursor-pointer active:scale-95"
+                    >
+                      ⬅️ A
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onPointerDown={(e) => {
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                      onCastPress();
+                    }}
+                    onPointerUp={onCastRelease}
+                    onPointerCancel={onCastRelease}
+                    className={`pointer-events-auto flex-1 max-w-[230px] h-14 rounded-full font-display font-extrabold text-base sm:text-lg shadow-xl cursor-pointer transition-transform active:scale-[0.98] ${
+                      hud.phase === 'bite'
+                        ? 'bg-amber-300 text-slate-950'
+                        : hud.phase === 'fight' && hud.fightStage === 'jump'
+                        ? 'bg-rose-400 text-slate-950'
+                        : !hud.isOnPier && hud.phase === 'idle'
+                        ? 'bg-slate-600 text-slate-200'
+                        : 'bg-sky-400 text-slate-950 hover:bg-sky-300'
+                    }`}
+                  >
+                    {mainBtnText}
+                  </button>
+
+                  {hud.phase === 'fight' && (
+                    <button
+                      type="button"
+                      onClick={() => onLeanRod(1)}
+                      aria-label="Отвести удилище вправо"
+                      className="pointer-events-auto h-14 px-3.5 rounded-full border border-sky-300/45 bg-[#0a1c2e]/92 text-white text-sm font-extrabold shadow-lg cursor-pointer active:scale-95"
+                    >
+                      D ➡️
+                    </button>
+                  )}
+                </div>
+              </>
+            )
           )}
         </div>
       )}
 
-      {/* Mobile Floating Alerts + Dedicated Touch Controls */}
-      {isMobileScheme && !hud.inShop && (
+      {/* Mobile Floating Alerts + Dedicated Touch Controls (including walkable shop!) */}
+      {isMobileScheme && (
         <>
-          {!hud.inHouse && (
+          {!hud.inHouse && !hud.inShop && (
             <div className="fixed inset-x-0 bottom-36 z-10 px-4 flex flex-col items-center gap-1.5 pointer-events-none">
               {hud.sneezeTimer > 0 && (
                 <button
@@ -805,6 +972,8 @@ export const GameHud: React.FC<GameHudProps> = ({
             onTwitchLure={onTwitchLure}
             onToggleCamera={onToggleCamera}
             onInteract={onInteract}
+            onToggleSwim={onToggleSwim}
+            onSetDive={onSetDive}
           />
         </>
       )}

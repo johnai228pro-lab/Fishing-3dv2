@@ -14,7 +14,9 @@ interface ModalsProps {
   onSleep: () => void;
   onToggleSilentMode: () => void;
   onTriggerBossCall: () => void;
-  onResolveCatch: (action: 'sell' | 'release' | 'takeLoot') => void;
+  onResolveCatch: (action: 'keep' | 'release' | 'takeLoot') => void;
+  onSelectChum: (id: FoodId) => void;
+  onUseChum: (id?: FoodId) => void;
   onInspectFish: (speciesIdx: number, weight: number, fromCatch: boolean) => void;
   onDismissNotification: (id: number) => void;
   onClearCall: () => void;
@@ -113,6 +115,8 @@ export const Modals: React.FC<ModalsProps> = ({
   onToggleSilentMode,
   onTriggerBossCall,
   onResolveCatch,
+  onSelectChum,
+  onUseChum,
   onInspectFish,
   onDismissNotification,
   onClearCall,
@@ -242,10 +246,18 @@ export const Modals: React.FC<ModalsProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => onResolveCatch('sell')}
-                        className="w-full rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 font-extrabold py-3 cursor-pointer tabular-nums"
+                        data-testid="catch-keep-btn"
+                        disabled={hud.fishBagCount >= hud.fishBagMax}
+                        onClick={() => onResolveCatch('keep')}
+                        className={`w-full rounded-xl font-extrabold py-3 tabular-nums ${
+                          hud.fishBagCount < hud.fishBagMax
+                            ? 'bg-emerald-400 hover:bg-emerald-300 text-slate-950 cursor-pointer'
+                            : 'bg-white/10 text-slate-400 cursor-default'
+                        }`}
                       >
-                        Продать за {c.sellPrice} ₽
+                        {hud.fishBagCount < hud.fishBagMax
+                          ? `🧺 Положить в садок (${hud.fishBagCount}/${hud.fishBagMax}) · ~${c.sellPrice} ₽ у Артура`
+                          : `🧺 Садок полон (${hud.fishBagCount}/${hud.fishBagMax}) — отпусти или продай в лавке`}
                       </button>
                       <button
                         type="button"
@@ -410,34 +422,93 @@ export const Modals: React.FC<ModalsProps> = ({
             <h2 className="font-display text-xl font-extrabold text-white mb-2">
               🎒 Рюкзак и припасы
             </h2>
-            <div className="rounded-xl bg-white/5 border border-white/10 p-3 text-xs font-bold text-slate-200 mb-3">
-              🍔 Сытость: {Math.round(save.hunger)}% · 💧 Жажда: {Math.round(save.thirst)}% · 😴 Бодрость: {Math.round(save.energy)}%
+            <div className="rounded-xl bg-white/5 border border-white/10 p-3 text-xs font-bold text-slate-200 mb-3 space-y-1">
+              <div className="tabular-nums">
+                🍔 Сытость: {Math.round(save.hunger)}% · 💧 Жажда: {Math.round(save.thirst)}% · 😴 Бодрость: {Math.round(save.energy)}%
+              </div>
+              {hud.staminaRegenBoost > 0 && (
+                <div className="text-emerald-300 tabular-nums">
+                  ⚡ Восстановление сил активно: ещё {Math.ceil(hud.staminaRegenBoost)}с
+                </div>
+              )}
+              {hud.tiredDebuff && (
+                <div className="text-rose-400">
+                  ⚠️ Голод/жажда &lt;25% — бег и подмотка замедлены!
+                </div>
+              )}
             </div>
+
+            {/* Kept Fish Basket Summary */}
+            <div className="rounded-xl bg-emerald-500/10 border border-emerald-400/25 p-3 mb-3">
+              <div className="flex items-center justify-between text-xs font-extrabold text-emerald-200 tabular-nums">
+                <span>🧺 Садок для улова: {hud.fishBagCount}/{hud.fishBagMax}</span>
+                <span>~{hud.fishBagTotalValue} ₽</span>
+              </div>
+              <div className="text-[11px] text-slate-300 mt-1">
+                {save.fishBag.length === 0
+                  ? 'Пока пусто. Пойманную рыбу можно сдать лично в лавке Артура или пожарить у костра.'
+                  : save.fishBag
+                      .slice(0, 5)
+                      .map((f) => `${SPECIES[f.speciesIdx]?.n ?? 'Рыба'} (${f.weight.toFixed(1)} кг)`)
+                      .join(', ') + (save.fishBag.length > 5 ? ` + ещё ${save.fishBag.length - 5}` : '')}
+              </div>
+            </div>
+
             <div className="space-y-2">
               {(Object.entries(FOODS) as Array<[FoodId, (typeof FOODS)[FoodId]]>).map(
                 ([id, item]) => {
                   const cnt = save.inv[id] || 0;
+                  const isSelectedChum = item.isChum && save.activeChum === id;
                   return (
                     <div
                       key={id}
-                      className="flex items-center justify-between gap-2 rounded-xl bg-white/5 border border-white/10 p-2.5"
+                      className={`flex items-center justify-between gap-2 rounded-xl border p-2.5 ${
+                        isSelectedChum
+                          ? 'bg-amber-500/12 border-amber-400/45'
+                          : 'bg-white/5 border-white/10'
+                      }`}
                     >
-                      <div>
-                        <div className="text-xs font-bold text-white">
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-white truncate">
                           {item.n} ({cnt} шт)
                         </div>
                         <div className="text-[11px] text-slate-400">{item.d}</div>
                       </div>
                       {item.isChum ? (
-                        <span className="text-[11px] text-amber-300 font-semibold">
-                          Кнопка 🌾
-                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => onSelectChum(id)}
+                            className={`rounded-lg px-2.5 py-1.5 text-[11px] font-extrabold cursor-pointer ${
+                              isSelectedChum
+                                ? 'bg-amber-400 text-slate-950'
+                                : 'bg-white/10 text-slate-200 hover:bg-white/20'
+                            }`}
+                          >
+                            {isSelectedChum ? 'Активна' : 'Выбрать'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={cnt <= 0}
+                            onClick={() => {
+                              onUseChum(id);
+                              onCloseModal();
+                            }}
+                            className={`rounded-lg px-2.5 py-1.5 text-[11px] font-extrabold ${
+                              cnt > 0
+                                ? 'bg-emerald-400 text-slate-950 cursor-pointer'
+                                : 'bg-white/10 text-slate-500 cursor-default'
+                            }`}
+                          >
+                            Бросить
+                          </button>
+                        </div>
                       ) : (
                         <button
                           type="button"
                           disabled={cnt <= 0}
                           onClick={() => onEatFood(id)}
-                          className={`rounded-lg px-3 py-1.5 text-xs font-extrabold ${
+                          className={`shrink-0 rounded-lg px-3 py-1.5 text-xs font-extrabold ${
                             cnt > 0
                               ? 'bg-sky-400 text-slate-950 cursor-pointer'
                               : 'bg-white/10 text-slate-500 cursor-default'

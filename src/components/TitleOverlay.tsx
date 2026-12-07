@@ -24,6 +24,7 @@ const PC_QUALITIES: Array<{ id: GfxQuality; label: string }> = [
   { id: 'medium', label: 'Средняя' },
   { id: 'high', label: 'Высокая' },
   { id: 'ultra', label: 'Ультра' },
+  { id: 'max', label: 'Макс.' },
 ];
 
 const CONTROL_MODES: Array<{ id: ControlMode; label: string }> = [
@@ -158,7 +159,7 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
                   );
                 })}
               </div>
-              <div className="grid grid-cols-4 gap-1.5 mt-1.5">
+              <div className="grid grid-cols-3 gap-1.5 mt-1.5">
                 {PC_QUALITIES.map((q) => (
                   <button
                     key={q.id}
