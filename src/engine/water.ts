@@ -62,6 +62,9 @@ const BIAS_MATRIX = new THREE.Matrix4().set(
 const _lookTarget = new THREE.Vector3();
 const _camForward = new THREE.Vector3();
 const _clipPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0.04);
+// Reused every mirror pass: no per-frame arrays / closures (keeps the GC quiet)
+const _clipPlanes: THREE.Plane[] = [_clipPlane];
+const _hiddenPrev: boolean[] = [];
 
 export function waveSurfaceAt(
   x: number,
@@ -491,7 +494,7 @@ export function createWaterSystem(
     hideOnReflect: THREE.Object3D[],
     force = false
   ): boolean {
-    // Half-rate update: the RT (and its texture matrix) stay untouched on odd frames, so they always match.
+    // Half-rate update (every 2nd frame): the RT and its texture matrix stay untouched on odd frames, so they always match.
     reflFrame++;
     if (!force && !forceNext && (reflFrame & 1) === 1) return false;
     forceNext = false;
@@ -520,10 +523,11 @@ export function createWaterSystem(
     textureMatrix.multiply(mirrorCam.matrixWorldInverse);
 
     // Small particles, grass, rod and the aim ring are skipped in the mirror pass (they are invisible at 256–384px anyway)
-    const prevStates = hideOnReflect.map((o) => o.visible);
-    hideOnReflect.forEach((o) => {
-      o.visible = false;
-    });
+    const hideN = hideOnReflect.length;
+    for (let i = 0; i < hideN; i++) {
+      _hiddenPrev[i] = hideOnReflect[i].visible;
+      hideOnReflect[i].visible = false;
+    }
     mesh.visible = false;
 
     const prevRT = renderer.getRenderTarget();
@@ -532,7 +536,7 @@ export function createWaterSystem(
     const prevShadowFlag = renderer.shadowMap.needsUpdate;
     renderer.shadowMap.autoUpdate = false;
     renderer.shadowMap.needsUpdate = false; // never re-render the sun shadow map for the mirror pass
-    renderer.clippingPlanes = [_clipPlane];
+    renderer.clippingPlanes = _clipPlanes;
     renderer.setRenderTarget(reflectionRT);
     renderer.clear();
     renderer.render(scene, mirrorCam);
@@ -542,9 +546,9 @@ export function createWaterSystem(
     renderer.shadowMap.needsUpdate = prevShadowFlag;
 
     mesh.visible = true;
-    hideOnReflect.forEach((o, i) => {
-      o.visible = prevStates[i];
-    });
+    for (let i = 0; i < hideN; i++) {
+      hideOnReflect[i].visible = _hiddenPrev[i];
+    }
     return true;
   }
 

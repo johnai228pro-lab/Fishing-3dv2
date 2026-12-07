@@ -55,8 +55,10 @@ import {
   gfxSettingsForQuality,
   nextGraphicsPreset,
   outdoorGroundHeight,
+  isMobileDevice,
   persistSaveState,
   pickSpeciesIndex,
+  sanitizeFpsLimit,
   sanitizeGfxSettings,
   shouldSpookFish,
   stepBuoyancy,
@@ -71,6 +73,7 @@ import type {
   FishingPhase,
   FoodId,
   ColorGradeId,
+  FpsLimit,
   GfxQuality,
   GfxSettings,
   GraphicsPreset,
@@ -303,7 +306,12 @@ export class FishingEngine {
   private giProbe: THREE.LightProbe;
   private roomEnvTex: THREE.Texture;
   private dynamicEnvTex: THREE.Texture | null = null;
+  /** render target that owns dynamicEnvTex: it (not just the texture) must be disposed, or the framebuffer leaks */
+  private dynamicEnvRT: THREE.WebGLRenderTarget | null = null;
   private lastPmremElev = -99;
+  private lastPmremT = -99;
+  private readonly isMobile = isMobileDevice();
+  private lastFrameTs = 0;
 
   private water: ReturnType<typeof createWaterSystem>;
   private waterNormTex: THREE.CanvasTexture;
@@ -665,7 +673,9 @@ export class FishingEngine {
     this.renderer = new THREE.WebGLRenderer({
       // No native MSAA (heavy on mobile GPUs): anti-aliasing is FXAA / SMAA in the post chain, see GfxSettings.aa
       antialias: false,
-      powerPreference: 'high-performance',
+      stencil: false, // no stencil ops anywhere: smaller default framebuffer on tiled mobile GPUs
+      depth: true,
+      powerPreference: 'high-performance', // keeps Dimensity / Snapdragon out of the browser's power-saving clocks
     });
     const initQ = this.save.gfxQuality ?? 'medium';
     const initProf = getQualityProfile(initQ, this.save.gfxMode === 'pt');
@@ -3091,24 +3101,35 @@ export class FishingEngine {
 
   private isComposerActive(): boolean {
     if (this.isSoftwareGl || !this.composer) return false;
-    // The post chain only runs when something needs it (keeps «Низкая» on the plain, cheapest path)
+    // Fast path: with N8AO and Bloom off (and no AA / grading picked) the scene goes straight to the screen via
+    // renderer.render() + AgX tone mapping: no HalfFloat buffers, no multi-pass chain. Exposure is applied by
+    // renderer.toneMappingExposure on that path, so it does not need the composer either.
     const g = this.save.gfx;
+    const rt = this.isRtEnabled();
     return (
-      g.ao !== 'off' ||
-      g.bloom > 0.005 ||
+      (rt && g.ao !== 'off' && g.aoIntensity > 0.01) ||
+      (rt && g.bloom > 0.005 && this.save.bloom) ||
       g.aa !== 'off' ||
       g.grading !== 'natural' ||
-      Math.abs(g.exposure - 1) > 0.01 ||
       Math.abs(g.saturation - 1) > 0.01 ||
       Boolean(this.inspectFish)
     );
   }
 
-  /** Pixel ratio from Render Scale. At the default 1.15x this is min(devicePixelRatio, 1.25). */
+  /**
+   * Pixel ratio from Render Scale. At the default 1.15x this is min(devicePixelRatio, 1.25).
+   * Phones / WebView: capped at 1.0 on «Низкая»/«Средняя» and at 1.25 otherwise, so a 1.5K–2K screen never
+   * floods the tile-GPU memory bus; the Render Scale slider can only lower the ratio below that cap.
+   */
   private computePixelRatio(): number {
     if (this.isSoftwareGl) return 1;
     const dpr = window.devicePixelRatio || 1;
     const scale = this.save.gfx.renderScale / 1.15;
+    if (this.isMobile) {
+      const q = this.save.gfxQuality ?? 'medium';
+      const cap = q === 'low' || q === 'medium' ? 1.0 : 1.25;
+      return Math.min(cap, Math.max(0.5, Math.min(dpr, cap) * scale));
+    }
     return Math.min(2.5, Math.max(0.5, Math.min(dpr, 1.25) * scale));
   }
 
@@ -3182,7 +3203,7 @@ export class FishingEngine {
     }
 
     // Vegetation density scales with the graphics preset (InstancedMesh counts)
-    const dens = q === 'low' ? 0.35 : q === 'medium' ? 0.7 : 1; // trees
+    const dens = q === 'low' ? 0.35 : q === 'medium' || (q === 'custom' && this.isMobile) ? 0.7 : 1; // trees
     const vegDens = gfx.vegetation; // grass & reeds: player slider 20–100 %
     const setDens = (im: THREE.InstancedMesh | undefined, f: number) => {
       if (im) im.count = Math.max(1, Math.round(im.instanceMatrix.count * f));
@@ -3232,8 +3253,7 @@ export class FishingEngine {
     this.syncComposerPasses();
 
     // Cap shadow-map size by what the GPU supports (keep touch devices at <= 2048/4096 to stay at 60 FPS)
-    const isTouch = typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0 && window.innerWidth < 1000;
-    const shadowCap = Math.min(this.renderer.capabilities.maxTextureSize || 4096, isTouch ? 2048 : 4096);
+    const shadowCap = Math.min(this.renderer.capabilities.maxTextureSize || 4096, this.isMobile ? 2048 : 4096);
     const shadowSize = Math.min(gfx.shadows === 'off' ? this.sun.shadow.mapSize.x : SHADOW_MAP_SIZES[gfx.shadows], shadowCap);
     if (shadowsOn && this.sun.shadow.mapSize.x !== shadowSize) {
       this.sun.shadow.mapSize.set(shadowSize, shadowSize);
@@ -3258,7 +3278,8 @@ export class FishingEngine {
     this.shopEnv?.setPtMode(ptOn);
     this.houseEnv?.syncState(this.save.house, this.save.season, ptOn);
     if (this.water) {
-      this.water.setReflectionRes(gfx.reflectionRes);
+      // Phones: the real mirror pass is always a small 256x256 target (refreshed every 2nd frame in water.ts)
+      this.water.setReflectionRes(this.isMobile ? 256 : gfx.reflectionRes);
       const wantPlanar = gfx.waterReflections === 'planar';
       this.water.setReflectionMode(gfx.waterReflections === 'basic' ? 0 : wantPlanar && rtOn ? 2 : 1);
       this.water.resize(w, h, this.isSoftwareGl, q);
@@ -3409,7 +3430,9 @@ export class FishingEngine {
   private ripple(x: number, z: number, scale: number, life: number) {
     const m = this.rips[this.ripIdx++ % this.rips.length];
     m.position.set(x, 0.035, z);
-    m.userData = { l: life, L: life, s: scale };
+    m.userData.l = life;
+    m.userData.L = life;
+    m.userData.s = scale;
     m.visible = true;
     this.water.triggerRipple(x, z, Math.min(2.0, scale * 0.85));
   }
@@ -4583,9 +4606,13 @@ export class FishingEngine {
     this.frameNo++;
     if (!this.isSoftwareGl && this.renderer.shadowMap.enabled) {
       // shadowMap.autoUpdate is false: the shadow map is re-rendered only on demand
-      const playerMoved = this.playerPos.distanceToSquared(this.lastShadowPos) > 0.04;
-      const boatMoved = this._boatPos2D.distanceToSquared(this.lastShadowBoat) > 0.0004;
-      if (this.shadowsDirty || playerMoved || boatMoved || (this.frameNo & 3) === 0) {
+      // Phones: the shadow map is re-rendered once per 4 frames at most (plus on explicit invalidation);
+      // desktop additionally refreshes as soon as the player / boat has moved.
+      const moved =
+        !this.isMobile &&
+        (this.playerPos.distanceToSquared(this.lastShadowPos) > 0.04 ||
+          this._boatPos2D.distanceToSquared(this.lastShadowBoat) > 0.0004);
+      if (this.shadowsDirty || moved || (this.frameNo & 3) === 0) {
         this.renderer.shadowMap.needsUpdate = true;
         this.shadowsDirty = false;
         this.lastShadowPos.copy(this.playerPos);
@@ -4614,8 +4641,40 @@ export class FishingEngine {
         if (!this.disposed) this.tick();
       });
     } else {
-      this.frameId = requestAnimationFrame(() => this.tick());
+      this.frameId = requestAnimationFrame(this.onFrame);
     }
+  }
+
+  /**
+   * rAF entry point with the frame limiter. The display keeps calling us at its own rate (60 / 90 / 120 / 144 Hz);
+   * a frame is only simulated and drawn once a full limit interval has passed. The remainder is carried over
+   * (lastFrameTs = ts - elapsed % interval), so the cadence does not drift and 60 FPS on a 60 Hz panel is not lost
+   * to timer jitter (1 ms tolerance). Skipped callbacks cost nothing: no simulation, no draw calls.
+   */
+  private onFrame = (ts: number) => {
+    if (this.disposed) return;
+    const limit = this.save.fpsLimit;
+    if (limit > 0) {
+      const interval = 1000 / limit;
+      const elapsed = ts - this.lastFrameTs;
+      if (elapsed < interval - 1) {
+        this.frameId = requestAnimationFrame(this.onFrame);
+        return;
+      }
+      this.lastFrameTs = elapsed > interval * 4 ? ts : ts - (elapsed % interval); // long stall: resync instead of bursting
+    } else {
+      this.lastFrameTs = ts;
+    }
+    this.tick();
+  };
+
+  public setFpsLimit(limit: FpsLimit) {
+    const next = sanitizeFpsLimit(limit, this.save.fpsLimit);
+    if (next === this.save.fpsLimit) return;
+    this.save.fpsLimit = next;
+    this.lastFrameTs = 0;
+    persistSaveState(this.save);
+    this.emitHud(); // the settings modal reads the value from the save
   }
 
   private afterDraw(cb: () => void) {
@@ -4950,7 +5009,13 @@ export class FishingEngine {
 
     // Throttled outdoor CubeCamera GI bounce -> PMREM environment + LightProbe SH
     const envStep = q === 'low' ? 99 : q === 'medium' ? 0.18 : q === 'ultra' ? 0.11 : 0.07;
-    if (!this.isSoftwareGl && Math.abs(day - this.lastPmremElev) > envStep) {
+    // Rebuilt at most once per 3 s (and only when the sun moved enough); a scene/season switch resets lastPmremElev and forces it.
+    const envForced = this.lastPmremElev === -99;
+    if (
+      !this.isSoftwareGl &&
+      (envForced || this.t - this.lastPmremT >= 3) &&
+      Math.abs(day - this.lastPmremElev) > envStep
+    ) {
       const prevPlayerVis = this.playerRig.group.visible;
       const prevRodVis = this.rodRig.pivot.visible;
       const prevAimVis = this.aimRing.visible;
@@ -4978,15 +5043,18 @@ export class FishingEngine {
       this.dustMotes.visible = prevDustVis;
       this.water.material.uniforms.uRtEnabled.value = prevWaterRt;
 
-      const nextEnv = this.pmremGen.fromCubemap(this.giCubeRT.texture).texture;
-      this.dynamicEnvTex?.dispose();
+      const nextRT = this.pmremGen.fromCubemap(this.giCubeRT.texture);
+      const nextEnv = nextRT.texture;
+      this.scene.environment = nextEnv; // swap first, then free the old target
+      this.dynamicEnvRT?.dispose();
+      this.dynamicEnvRT = nextRT;
       this.dynamicEnvTex = nextEnv;
-      this.scene.environment = nextEnv;
 
       void LightProbeGenerator.fromCubeRenderTarget(this.renderer, this.giCubeRT).then((probe) => {
         if (!this.disposed) this.giProbe.sh.copy(probe.sh);
       });
       this.lastPmremElev = day;
+      this.lastPmremT = this.t;
     }
 
     // Volumetric sun-tracking god rays (screen-space GodRaysEffect + sky cones)
@@ -5062,7 +5130,13 @@ export class FishingEngine {
     this.smokeT -= dt;
     if (this.smokeT <= 0) {
       this.smokeT = 0.45;
-      const puff = this.smokePuffs.find((p) => p.life <= 0);
+      let puff: (typeof this.smokePuffs)[number] | undefined;
+      for (let i = 0; i < this.smokePuffs.length; i++) {
+        if (this.smokePuffs[i].life <= 0) {
+          puff = this.smokePuffs[i];
+          break;
+        }
+      }
       if (puff) {
         this._vTmp.copy(this.shoreCabin.chimneyTop).applyMatrix4(this.shoreCabin.group.matrixWorld);
         puff.s.position.copy(this._vTmp);
@@ -6004,7 +6078,8 @@ export class FishingEngine {
     this.dustMotes.geometry.dispose();
     (this.dustMotes.material as THREE.Material).dispose();
     this.giCubeRT.dispose();
-    this.dynamicEnvTex?.dispose();
+    this.dynamicEnvRT?.dispose();
+    this.dynamicEnvTex = null;
     this.roomEnvTex.dispose();
     this.pmremGen.dispose();
     this.n8aoPass?.dispose();
