@@ -1051,6 +1051,169 @@ export function buildPlayerRig(): PlayerRig {
   };
 }
 
+export interface FlyingBirdRig {
+  group: THREE.Group;
+  body: THREE.Mesh;
+  head: THREE.Group;
+  leftWingPivot: THREE.Group;
+  rightWingPivot: THREE.Group;
+  leftOuterWing: THREE.Group;
+  rightOuterWing: THREE.Group;
+}
+
+export function buildFlyingBirdRig(variant: 'gull' | 'duck' = 'gull'): FlyingBirdRig {
+  const group = new THREE.Group();
+
+  const isGull = variant === 'gull';
+  const bodyColor = isGull ? 0xf2f6fa : 0x6b5340;
+  const backColor = isGull ? 0xd5dfe8 : 0x4b3b2c;
+  const wingInnerColor = isGull ? 0xc8d4df : 0x5c4a38;
+  const wingTipColor = isGull ? 0x26313c : 0x2a3340;
+  const headColor = isGull ? 0xffffff : 0x1b5e3c;
+  const beakColor = isGull ? 0xf2a922 : 0xd99b26;
+
+  const bodyMat = stdMat(bodyColor, 0.58);
+  const backMat = stdMat(backColor, 0.65);
+  const wingMat = stdMat(wingInnerColor, 0.62);
+  const tipMat = stdMat(wingTipColor, 0.68);
+  const headMat = stdMat(headColor, isGull ? 0.52 : 0.42, isGull ? 0 : 0.12);
+  const beakMat = stdMat(beakColor, 0.42);
+  const eyeMat = stdMat(0x0b0e12, 0.12);
+
+  // Streamlined 3D torso facing +X
+  const body = new THREE.Mesh(new THREE.SphereGeometry(0.125, 12, 10), bodyMat);
+  body.scale.set(1.95, 0.82, 0.86);
+  body.castShadow = true;
+  group.add(body);
+
+  // Dorsal mantle / plumage saddle
+  const mantle = new THREE.Mesh(new THREE.SphereGeometry(0.112, 10, 8), backMat);
+  mantle.scale.set(1.55, 0.55, 0.8);
+  mantle.position.set(-0.02, 0.04, 0);
+  group.add(mantle);
+
+  // Fanned 3D tail feathers toward -X
+  const tailGeo = new THREE.ConeGeometry(0.085, 0.24, 5);
+  tailGeo.rotateZ(Math.PI / 2);
+  tailGeo.scale(1, 0.22, 1.35);
+  const tail = new THREE.Mesh(tailGeo, isGull ? bodyMat : tipMat);
+  tail.position.set(-0.26, 0.02, 0);
+  tail.rotation.z = 0.12;
+  group.add(tail);
+
+  // Neck + Head + Pointed Beak group at +X
+  const head = new THREE.Group();
+  head.position.set(0.2, 0.05, 0);
+  group.add(head);
+
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.068, 0.11, 8), isGull ? bodyMat : headMat);
+  neck.rotation.z = -0.58;
+  neck.position.set(0.02, 0.02, 0);
+  head.add(neck);
+
+  if (!isGull) {
+    const collar = new THREE.Mesh(new THREE.TorusGeometry(0.054, 0.012, 6, 12), bodyMat);
+    collar.rotation.y = Math.PI / 2;
+    collar.rotation.x = 0.55;
+    collar.position.set(0.015, 0.015, 0);
+    head.add(collar);
+  }
+
+  const skull = new THREE.Mesh(new THREE.SphereGeometry(0.072, 10, 8), headMat);
+  skull.scale.set(1.15, 0.96, 0.92);
+  skull.position.set(0.07, 0.065, 0);
+  head.add(skull);
+
+  const beak = new THREE.Mesh(new THREE.ConeGeometry(0.024, 0.115, 6).rotateZ(-Math.PI / 2), beakMat);
+  beak.scale.set(1, 0.72, 0.85);
+  beak.position.set(0.165, 0.055, 0);
+  head.add(beak);
+
+  for (const side of [-1, 1]) {
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.013, 6, 6), eyeMat);
+    eye.position.set(0.095, 0.082, side * 0.052);
+    head.add(eye);
+  }
+
+  // Hierarchical 2-segment wings: inner shoulder pivot -> wrist -> outer primary tip
+  const makeWing = (side: -1 | 1): { pivot: THREE.Group; outer: THREE.Group } => {
+    const pivot = new THREE.Group();
+    pivot.position.set(0.03, 0.035, side * 0.075);
+
+    // Swept inner wing
+    const innerMesh = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.024, 0.28), wingMat);
+    innerMesh.position.set(-0.02, 0, side * 0.14);
+    innerMesh.rotation.y = side * -0.18;
+    innerMesh.castShadow = true;
+    pivot.add(innerMesh);
+
+    const outer = new THREE.Group();
+    outer.position.set(-0.04, 0, side * 0.27);
+    pivot.add(outer);
+
+    // Tapered swept primary wingtip
+    const tipGeo = new THREE.ConeGeometry(0.085, 0.34, 4);
+    tipGeo.rotateX(side * (Math.PI / 2));
+    tipGeo.scale(1.1, 0.18, 1);
+    const tipMesh = new THREE.Mesh(tipGeo, tipMat);
+    tipMesh.position.set(-0.04, 0, side * 0.16);
+    tipMesh.rotation.y = side * -0.34;
+    tipMesh.castShadow = true;
+    outer.add(tipMesh);
+
+    if (!isGull) {
+      const speculum = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.02, 0.1), stdMat(0x2d62a8, 0.35, 0.25));
+      speculum.position.set(-0.05, 0.005, side * 0.04);
+      outer.add(speculum);
+    }
+
+    group.add(pivot);
+    return { pivot, outer };
+  };
+
+  const left = makeWing(-1);
+  const right = makeWing(1);
+
+  return {
+    group,
+    body,
+    head,
+    leftWingPivot: left.pivot,
+    rightWingPivot: right.pivot,
+    leftOuterWing: left.outer,
+    rightOuterWing: right.outer,
+  };
+}
+
+export function animateFlyingBirdRig(
+  rig: FlyingBirdRig,
+  t: number,
+  phase: number,
+  gliding = false,
+  flapSpeed = 7.4
+): void {
+  if (gliding) {
+    const glideTilt = 0.14 + Math.sin(t * 2.2 + phase) * 0.05;
+    rig.leftWingPivot.rotation.x = glideTilt;
+    rig.rightWingPivot.rotation.x = -glideTilt;
+    rig.leftOuterWing.rotation.x = -0.1;
+    rig.rightOuterWing.rotation.x = 0.1;
+    rig.head.rotation.z = Math.sin(t * 1.4 + phase) * 0.05;
+    return;
+  }
+
+  const w = t * flapSpeed + phase;
+  const innerFlap = Math.sin(w) * 0.56 + 0.06;
+  const outerFlap = Math.sin(w - 0.65) * 0.44;
+  // +X rotation lifts -Z (left wing) up and -X rotation lifts +Z (right wing) up
+  rig.leftWingPivot.rotation.x = innerFlap;
+  rig.rightWingPivot.rotation.x = -innerFlap;
+  rig.leftOuterWing.rotation.x = outerFlap;
+  rig.rightOuterWing.rotation.x = -outerFlap;
+  rig.body.position.y = -Math.sin(w) * 0.025;
+  rig.head.rotation.z = Math.sin(w) * 0.04;
+}
+
 export function animatePlayerRig(
   rig: PlayerRig,
   t: number,
@@ -1059,8 +1222,26 @@ export function animatePlayerRig(
   pitch: number,
   rodVisible: boolean,
   castCharge: number,
-  rodLean: number
+  rodLean: number,
+  rodBend = 0,
+  swimming = false,
+  diving = false
 ): void {
+  if (swimming) {
+    rig.handRodPivot.visible = false;
+    rig.bodyGroup.rotation.x = diving ? -1.16 : -0.94;
+    rig.bodyGroup.position.y = diving ? -0.45 : -0.58 + Math.sin(t * 3.1) * 0.04;
+    rig.headGroup.rotation.x = diving ? 0.55 : 0.72;
+    const stroke = t * (3.6 + speedNorm * 4.5);
+    rig.leftArm.rotation.x = Math.sin(stroke) * 1.25 - 0.65;
+    rig.rightArm.rotation.x = Math.sin(stroke + Math.PI) * 1.25 - 0.65;
+    rig.rightArm.rotation.z = 0.2;
+    rig.leftLeg.rotation.x = Math.sin(stroke * 1.6) * 0.52;
+    rig.rightLeg.rotation.x = -Math.sin(stroke * 1.6) * 0.52;
+    return;
+  }
+
+  rig.bodyGroup.rotation.x = 0;
   const stride = Math.sin(walkPhase) * 0.58 * speedNorm;
   rig.leftLeg.rotation.x = stride;
   rig.rightLeg.rotation.x = -stride;
@@ -1073,11 +1254,149 @@ export function animatePlayerRig(
   rig.handRodPivot.visible = rodVisible;
 
   if (rodVisible) {
-    rig.rightArm.rotation.x = 0.68 - castCharge * 0.65;
+    rig.rightArm.rotation.x = 0.68 - castCharge * 0.65 + rodBend * 0.22;
     rig.rightArm.rotation.z = rodLean * 0.28;
-    rig.handRodPivot.rotation.x = -0.92 - castCharge * 0.35;
+    rig.handRodPivot.rotation.x = -0.92 - castCharge * 0.35 + rodBend * 0.45;
   } else {
     rig.rightArm.rotation.x = stride * 0.65;
     rig.rightArm.rotation.z = 0;
   }
+}
+
+export interface HorizonVillageRig {
+  group: THREE.Group;
+  windowMat: THREE.MeshStandardMaterial;
+  lighthouseBeacon: THREE.Group;
+  lighthouseLampMat: THREE.MeshStandardMaterial;
+  beamMat: THREE.MeshBasicMaterial;
+}
+
+export function buildHorizonVillage(): HorizonVillageRig {
+  const group = new THREE.Group();
+
+  const wallMat = stdMat(0xcbbda8, 0.88);
+  const logMat = stdMat(0x6e4d33, 0.85);
+  const roofDarkMat = stdMat(0x523426, 0.82);
+  const roofSlateMat = stdMat(0x3b4c5a, 0.78);
+  const whiteBrickMat = stdMat(0xedeae2, 0.82);
+  const redStripeMat = stdMat(0xb8382c, 0.75);
+  const dockMat = stdMat(0x7c5a3c, 0.86);
+
+  const windowMat = new THREE.MeshStandardMaterial({
+    color: 0xffd27a,
+    emissive: 0xffae42,
+    emissiveIntensity: 0.4,
+    roughness: 0.35,
+  });
+
+  // Distant village cottages along the far shore (-98 .. -84 Z)
+  const cottages: Array<[number, number, number, number, boolean]> = [
+    [-46, -89, 1.05, 0.28, false],
+    [-35, -93, 1.25, -0.15, true],
+    [-22, -95, 0.95, 0.4, false],
+    [-8, -96, 1.32, 0.08, true],
+    [8, -94, 1.08, -0.32, false],
+    [23, -91, 1.2, 0.22, true],
+    [38, -88, 1.0, -0.25, false],
+  ];
+
+  for (const [cx, cz, sc, rot, isStone] of cottages) {
+    const c = new THREE.Group();
+    c.position.set(cx, 0.55, cz);
+    c.rotation.y = rot;
+    c.scale.setScalar(sc);
+
+    const body = new THREE.Mesh(new THREE.BoxGeometry(4.4, 2.7, 3.4), isStone ? wallMat : logMat);
+    body.position.y = 1.35;
+    c.add(body);
+
+    const roof = new THREE.Mesh(new THREE.ConeGeometry(3.5, 2.1, 4), isStone ? roofSlateMat : roofDarkMat);
+    roof.rotation.y = Math.PI / 4;
+    roof.position.y = 3.65;
+    c.add(roof);
+
+    const chimney = new THREE.Mesh(new THREE.BoxGeometry(0.45, 1.4, 0.45), stdMat(0x63554c, 0.92));
+    chimney.position.set(1.1, 3.8, -0.6);
+    c.add(chimney);
+
+    for (const wx of [-1.05, 1.05]) {
+      const win = new THREE.Mesh(new THREE.PlaneGeometry(0.75, 0.85), windowMat);
+      win.position.set(wx, 1.45, 1.72);
+      c.add(win);
+    }
+
+    // Distant fishing jetty in front of village houses
+    if (isStone) {
+      const pier = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.22, 5.2), dockMat);
+      pier.position.set(0, -0.18, 4.6);
+      c.add(pier);
+    }
+
+    group.add(c);
+  }
+
+  // Far coastal headland Lighthouse (on the right rocky promontory)
+  const lh = new THREE.Group();
+  lh.position.set(66, 0.6, -78);
+
+  const plinth = new THREE.Mesh(new THREE.CylinderGeometry(4.4, 5.4, 2.4, 12), stdMat(0x4b535c, 0.92));
+  plinth.position.y = 1.0;
+  lh.add(plinth);
+
+  const lowerTower = new THREE.Mesh(new THREE.CylinderGeometry(2.1, 2.7, 6.2, 14), whiteBrickMat);
+  lowerTower.position.y = 5.1;
+  lh.add(lowerTower);
+
+  const redBand = new THREE.Mesh(new THREE.CylinderGeometry(1.85, 2.1, 3.4, 14), redStripeMat);
+  redBand.position.y = 9.9;
+  lh.add(redBand);
+
+  const upperTower = new THREE.Mesh(new THREE.CylinderGeometry(1.65, 1.85, 3.6, 14), whiteBrickMat);
+  upperTower.position.y = 13.4;
+  lh.add(upperTower);
+
+  const gallery = new THREE.Mesh(new THREE.CylinderGeometry(2.25, 2.1, 0.45, 16), stdMat(0x232a32, 0.72));
+  gallery.position.y = 15.3;
+  lh.add(gallery);
+
+  const lighthouseLampMat = new THREE.MeshStandardMaterial({
+    color: 0xfff2ba,
+    emissive: 0xffd566,
+    emissiveIntensity: 1.8,
+    roughness: 0.2,
+  });
+  const lantern = new THREE.Mesh(new THREE.CylinderGeometry(1.25, 1.25, 1.65, 12), lighthouseLampMat);
+  lantern.position.y = 16.3;
+  lh.add(lantern);
+
+  const cap = new THREE.Mesh(new THREE.ConeGeometry(1.65, 1.45, 12), redStripeMat);
+  cap.position.y = 17.8;
+  lh.add(cap);
+
+  const lighthouseBeacon = new THREE.Group();
+  lighthouseBeacon.position.y = 16.3;
+  const beamMat = new THREE.MeshBasicMaterial({
+    color: 0xffe69c,
+    transparent: true,
+    opacity: 0.16,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  const beamGeo = new THREE.ConeGeometry(4.8, 38, 12, 1, true);
+  beamGeo.rotateX(Math.PI / 2);
+  beamGeo.translate(0, 0, 19);
+  const beamMesh = new THREE.Mesh(beamGeo, beamMat);
+  lighthouseBeacon.add(beamMesh);
+  lh.add(lighthouseBeacon);
+
+  group.add(lh);
+
+  return {
+    group,
+    windowMat,
+    lighthouseBeacon,
+    lighthouseLampMat,
+    beamMat,
+  };
 }

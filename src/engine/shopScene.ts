@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { ShopCategory } from '../game/types';
+import type { InteractableId, ShopCategory } from '../game/types';
 import { stdMat } from './models';
 import {
   disposePbrSet,
@@ -22,6 +22,7 @@ export interface ShopEnvironment {
   root: THREE.Group;
   displayGroup: THREE.Group;
   setDisplayItem: (tab: ShopCategory, tier: number) => void;
+  setHighlight: (id: InteractableId | null) => void;
   setSeason: (seasonIdx: number) => void;
   setTextureQuality: (texSize: number) => void;
   triggerNod: (amount?: number) => void;
@@ -504,6 +505,98 @@ export function createShopEnvironment(
     root.add(hoop);
   }
 
+  // Walkable shop display stands: Rods & Line rack (-4.15, 1.8), Reel & Sonar showcase (3.65, 1.5), Tourist gear crate (-4.6, 3.8), Exit door (0, 6.92)
+  const rodRack = new THREE.Group();
+  rodRack.position.set(-4.15, 0, 1.8);
+  rodRack.add(new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.14, 1.05), timberMat).translateY(0.07));
+  rodRack.add(new THREE.Mesh(new THREE.BoxGeometry(1.05, 0.08, 0.92), timberMat).translateY(1.25));
+  for (const px of [-0.45, 0.45]) {
+    rodRack.add(new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 1.25, 8), timberMat).translateX(px).translateY(0.65));
+  }
+  for (let ri = 0; ri < 4; ri++) {
+    const rx = -0.34 + ri * 0.22;
+    const rodCol = [0x6e4a2b, 0x2c82d6, 0x1e252c, 0xd89f2c][ri];
+    rodRack.add(new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.026, 2.2, 8), stdMat(rodCol, 0.25, 0.65)).translateX(rx).translateY(1.18));
+    rodRack.add(new THREE.Mesh(new THREE.TorusGeometry(0.075, 0.024, 6, 12).rotateX(Math.PI / 2), stdMat(0x8be2ff, 0.3)).translateX(rx).translateY(0.22).translateZ(0.26));
+  }
+  root.add(rodRack);
+
+  const reelShowcase = new THREE.Group();
+  reelShowcase.position.set(3.65, 0, 1.5);
+  reelShowcase.add(new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.92, 1.05), stdMat(0x283644, 0.55, 0.2)).translateY(0.46));
+  reelShowcase.add(new THREE.Mesh(new THREE.BoxGeometry(1.26, 0.08, 1.1), timberMat).translateY(0.96));
+  reelShowcase.add(new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.18, 0.22, 16).rotateZ(Math.PI / 2), pendantMat).translateX(-0.28).translateY(1.15));
+  reelShowcase.add(new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.26, 0.1), brushedIronMat).translateX(0.28).translateY(1.14));
+  reelShowcase.add(
+    new THREE.Mesh(
+      new THREE.PlaneGeometry(0.3, 0.19),
+      new THREE.MeshStandardMaterial({ color: 0x18e896, emissive: 0x12d884, emissiveIntensity: 1.05, roughness: 0.2 })
+    )
+      .translateX(0.28)
+      .translateY(1.14)
+      .translateZ(0.055)
+  );
+  root.add(reelShowcase);
+
+  const gearStand = new THREE.Group();
+  gearStand.position.set(-4.6, 0, 3.8);
+  gearStand.add(new THREE.Mesh(new THREE.BoxGeometry(1.25, 0.78, 1.05), timberMat).translateY(0.39));
+  const miniBoat = new THREE.Mesh(new THREE.ConeGeometry(0.36, 1.05, 6), stdMat(0x2d6aa4, 0.45));
+  miniBoat.rotation.x = Math.PI / 2;
+  miniBoat.scale.set(1, 1, 0.45);
+  miniBoat.position.set(-0.18, 0.9, 0.05);
+  gearStand.add(miniBoat);
+  const packMesh = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.42, 0.26), stdMat(0x3a6440, 0.85));
+  packMesh.position.set(0.32, 0.99, -0.05);
+  gearStand.add(packMesh);
+  root.add(gearStand);
+
+  // Wooden exit door on the rear wall (+Z)
+  const exitDoor = new THREE.Group();
+  exitDoor.position.set(0, 0, 6.9);
+  exitDoor.add(new THREE.Mesh(new THREE.BoxGeometry(2.1, 3.0, 0.18), timberMat).translateY(1.5));
+  exitDoor.add(new THREE.Mesh(new THREE.BoxGeometry(1.65, 2.75, 0.12), stdMat(0x3b2615, 0.72)).translateY(1.4));
+  exitDoor.add(new THREE.Mesh(new THREE.SphereGeometry(0.06, 8, 8), pendantMat).translateX(0.62).translateY(1.32).translateZ(-0.1));
+  exitDoor.add(
+    new THREE.Mesh(
+      new THREE.PlaneGeometry(1.4, 0.34),
+      new THREE.MeshStandardMaterial({ color: 0x8ef5b0, emissive: 0x3ad67a, emissiveIntensity: 0.95 })
+    )
+      .translateY(3.25)
+      .translateZ(-0.08)
+      .rotateY(Math.PI)
+  );
+  root.add(exitDoor);
+
+  // Glowing floor interaction rings for walkable stations
+  const stationCoords: Array<[InteractableId, number, number]> = [
+    ['shop_counter', 0, 0.15],
+    ['shop_rods', -3.2, 1.8],
+    ['shop_reels', 2.6, 1.5],
+    ['shop_food', 4.7, -1.1],
+    ['shop_gear', -3.5, 3.8],
+    ['shop_exit', 0, 5.75],
+  ];
+  const stationRings: Partial<Record<InteractableId, { mesh: THREE.Mesh; mat: THREE.MeshStandardMaterial }>> = {};
+  for (const [id, sx, sz] of stationCoords) {
+    const rMat = new THREE.MeshStandardMaterial({
+      color: id === 'shop_exit' ? 0x6ef5a4 : 0x56d8ff,
+      emissive: id === 'shop_exit' ? 0x38d87a : 0x2cc4f5,
+      emissiveIntensity: 0.55,
+      transparent: true,
+      opacity: 0.45,
+      roughness: 0.3,
+    });
+    const rMesh = new THREE.Mesh(new THREE.RingGeometry(0.45, 0.58, 28).rotateX(-Math.PI / 2), rMat);
+    rMesh.position.set(sx, 0.032, sz);
+    root.add(rMesh);
+    stationRings[id] = { mesh: rMesh, mat: rMat };
+  }
+  let highlightedStation: InteractableId | null = null;
+  function setHighlight(id: InteractableId | null) {
+    highlightedStation = id;
+  }
+
   // Painted + neon sign
   const sign = new THREE.Mesh(
     new THREE.PlaneGeometry(5.6, 1.4),
@@ -972,6 +1065,25 @@ export function createShopEnvironment(
       }
       grp.rotation.z = 0.95;
       displayGroup.add(grp);
+    } else if (tab === 'line') {
+      const grp = new THREE.Group();
+      grp.add(new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 0.06, 20), brushedIronMat).translateY(-0.14));
+      grp.add(new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 0.06, 20), brushedIronMat).translateY(0.14));
+      grp.add(new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.22, 20), stdMat([0x9ad8ff, 0x62f2c8, 0xffd24d, 0xd888ff][lv], 0.28, 0.2)));
+      displayGroup.add(grp);
+    } else if (tab === 'boat') {
+      const grp = new THREE.Group();
+      const hull = new THREE.Mesh(new THREE.ConeGeometry(0.34, 1.15, 7), mat);
+      hull.rotation.x = Math.PI / 2;
+      hull.scale.set(1.1, 1, 0.45);
+      grp.add(hull);
+      grp.add(new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.08, 0.14), timberMat).translateY(0.12));
+      displayGroup.add(grp);
+    } else if (tab === 'bag') {
+      const grp = new THREE.Group();
+      grp.add(new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.48, 0.28), stdMat([0x5a6e46, 0x2c6888, 0xb87628, 0x243448][lv], 0.85)));
+      grp.add(new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.12, 0.3), accent).translateY(0.2));
+      displayGroup.add(grp);
     } else if (tab === 'reel') {
       const grp = new THREE.Group();
       grp.add(new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.22, 0.26, 20).rotateZ(Math.PI / 2), mat));
@@ -1183,6 +1295,16 @@ export function createShopEnvironment(
       af.m.position.y = af.baseY + Math.cos(t * 1.8 + af.ph) * 0.04;
       af.m.rotation.y = Math.cos(t * 1.1 + af.ph) > 0 ? 0 : Math.PI;
     }
+
+    for (const [id] of stationCoords) {
+      const entry = stationRings[id];
+      if (!entry) continue;
+      const active = id === highlightedStation;
+      const pulse = active ? 1.12 + Math.sin(t * 5.2) * 0.09 : 0.96;
+      entry.mesh.scale.set(pulse, pulse, 1);
+      entry.mat.emissiveIntensity = active ? 1.7 : 0.45;
+      entry.mat.opacity = active ? 0.88 : 0.36;
+    }
   }
 
   setSeason(1);
@@ -1193,6 +1315,7 @@ export function createShopEnvironment(
     root,
     displayGroup,
     setDisplayItem,
+    setHighlight,
     setSeason,
     setTextureQuality,
     triggerNod,

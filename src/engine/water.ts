@@ -22,7 +22,7 @@ export interface WaterSystem {
   ) => boolean;
   /** 0 = basic glints only, 1 = sky reflection, 2 = real planar reflection */
   setReflectionMode: (mode: 0 | 1 | 2) => void;
-  /** square render-target side in px (256 Medium · 320 High · 384 Ultra) */
+  /** square render-target side in px (256 Medium · 320 High · 512 Ultra · 768 Max) */
   setReflectionRes: (res: number) => void;
   updateUniforms: (params: {
     time: number;
@@ -43,6 +43,8 @@ export interface WaterSystem {
     moonIntensity: number;
     boatPos: THREE.Vector2;
     farBoatWake?: THREE.Vector4;
+    bobberPos?: THREE.Vector3;
+    lineEntry?: THREE.Vector4;
     cloudCoverage?: number;
     fogColor: THREE.Color;
     fogDensity: number;
@@ -99,7 +101,7 @@ export function createWaterSystem(
   const geo = new THREE.PlaneGeometry(260, 260, 128, 128);
   geo.rotateX(-Math.PI / 2);
 
-  const rippleArray = Array.from({ length: 6 }, () => new THREE.Vector4(0, 0, -999, 0));
+  const rippleArray = Array.from({ length: 8 }, () => new THREE.Vector4(0, 0, -999, 0));
   let rippleIdx = 0;
 
   const uniforms = {
@@ -126,6 +128,8 @@ export function createWaterSystem(
     uMoonIntensity: { value: 0.0 },
     uBoatPos: { value: new THREE.Vector2(4.5, -2.8) },
     uFarBoatWake: { value: new THREE.Vector4(18, -32, 1, 0.7) },
+    uBobberPos: { value: new THREE.Vector3(0, 0, 0) },
+    uLineEntry: { value: new THREE.Vector4(0, 0, 0, 0) },
     uCloudCoverage: { value: 0.25 },
     uRipples: { value: rippleArray },
     uFogColor: { value: new THREE.Color(0x8ec9ee) },
@@ -134,11 +138,13 @@ export function createWaterSystem(
 
   const material = new THREE.ShaderMaterial({
     uniforms,
+    precision: 'highp',
     transparent: true,
     vertexShader: `
       uniform float uTime;
       uniform float uWind;
       uniform float uDetail;
+      uniform float uIsWinter;
       uniform mat4 uTextureMatrix;
 
       varying vec3 vWorldPos;
@@ -166,8 +172,11 @@ export function createWaterSystem(
       void main() {
         vUv = uv;
         vec4 worldPos = modelMatrix * vec4(position, 1.0);
-        vec2 slope;
-        float h = waveFn(worldPos.xz, uTime, uWind, slope);
+        vec2 slope = vec2(0.0);
+        float h = 0.0;
+        if (uIsWinter < 0.5) {
+          h = waveFn(worldPos.xz, uTime, uWind, slope);
+        }
         worldPos.y += h;
         vWaveH = h;
         vWaveSlope = slope;
@@ -199,8 +208,10 @@ export function createWaterSystem(
       uniform float uMoonIntensity;
       uniform vec2 uBoatPos;
       uniform vec4 uFarBoatWake;
+      uniform vec3 uBobberPos;
+      uniform vec4 uLineEntry;
       uniform float uCloudCoverage;
-      uniform vec4 uRipples[6];
+      uniform vec4 uRipples[8];
       uniform vec3 uFogColor;
       uniform float uFogDensity;
 
@@ -305,7 +316,7 @@ export function createWaterSystem(
         // Expanding concentric ripples from bobber splash, line-tension sprays, nibbles, fish jumps
         vec2 rippleSlope = vec2(0.0);
         float rippleFoam = 0.0;
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 8; i++) {
           vec4 rip = uRipples[i];
           float age = uTime - rip.z;
           if (age >= 0.0 && age < 3.6 && rip.w > 0.01) {
@@ -320,6 +331,36 @@ export function createWaterSystem(
             vec2 dir = d > 0.02 ? dVec / d : vec2(0.0);
             rippleSlope += dir * cos(phase) * band * fade * 0.42;
             rippleFoam += max(0.0, ringWave) * 0.38;
+          }
+        }
+
+        // Continuous dynamic concentric circles radiating from the floating bobber (works in winter ice hole too!)
+        if (uBobberPos.z > 0.01) {
+          vec2 bVec = wp - uBobberPos.xy;
+          float bDist = length(bVec);
+          if (bDist < 4.5) {
+            float bIntensity = clamp(uBobberPos.z, 0.0, 2.0) * (uIsWinter > 0.5 ? 0.65 : 1.0);
+            float bAtten = exp(-bDist * 1.25) * smoothstep(4.5, 0.25, bDist);
+            float bPhase1 = bDist * 13.5 - uTime * 5.2;
+            float bPhase2 = bDist * 22.0 - uTime * 7.8;
+            vec2 bDir = bDist > 0.02 ? bVec / bDist : vec2(0.0);
+            float bWave = sin(bPhase1) * 0.72 + sin(bPhase2) * 0.28;
+            rippleSlope += bDir * (cos(bPhase1) * 0.72 + cos(bPhase2) * 0.35) * bAtten * bIntensity * 0.36;
+            rippleFoam += max(0.0, bWave) * bAtten * bIntensity * 0.28;
+          }
+        }
+
+        // Fine dynamic ripples generated where the moving fishing line cuts/skims the water surface
+        if (uLineEntry.z > 0.01) {
+          vec2 lVec = wp - uLineEntry.xy;
+          float lDist = length(lVec);
+          if (lDist < 3.2) {
+            float lIntensity = clamp(uLineEntry.z, 0.0, 1.8) * (uIsWinter > 0.5 ? 0.65 : 1.0);
+            float lAtten = exp(-lDist * 1.85) * smoothstep(3.2, 0.15, lDist);
+            float lPhase = lDist * 19.0 - uTime * 7.4;
+            vec2 lDir = lDist > 0.02 ? lVec / lDist : vec2(0.0);
+            rippleSlope += lDir * cos(lPhase) * lAtten * lIntensity * 0.30;
+            rippleFoam += max(0.0, sin(lPhase)) * lAtten * lIntensity * 0.22;
           }
         }
 
@@ -356,7 +397,7 @@ export function createWaterSystem(
           }
         }
 
-        float rippleGain = 0.44 + uWind * 0.6 + uPtEnabled * 0.14;
+        float rippleGain = (0.44 + uWind * 0.6 + uPtEnabled * 0.14) * (1.0 - uIsWinter * 0.92);
         vec3 normal = normalize(vec3(
           (n1.x + n2.x * 0.68 + n3.x * 0.34 * capGain + n4.x * 0.22 * capGain + sSlope.x * 0.14 * uDetail) * rippleGain - vWaveSlope.x * 0.95 - rippleSlope.x - wakeSlope.x,
           2.18,
@@ -378,8 +419,12 @@ export function createWaterSystem(
         vec2 projUv = vReflectUv.xy / max(vReflectUv.w, 0.0001);
         // Wave normals bend the mirror image; stronger at grazing angles (Fresnel) where the surface is a true mirror
         vec2 distOffset = normal.xz * (0.044 + uWind * 0.036) * mix(1.55, 0.7, NdotV);
-        vec2 reflUv = clamp(projUv + distOffset, vec2(0.004), vec2(0.996));
-        vec3 planarRefl = texture2D(uReflectionMap, reflUv).rgb;
+        vec2 rawReflUv = projUv + distOffset;
+        vec2 edgeMargin = min(rawReflUv, 1.0 - rawReflUv);
+        float edgeFade = smoothstep(0.0, 0.095, min(edgeMargin.x, edgeMargin.y)) * step(0.0, vReflectUv.w);
+        vec2 reflUv = clamp(rawReflUv, vec2(0.004), vec2(0.996));
+        vec3 planarSample = texture2D(uReflectionMap, reflUv).rgb;
+        vec3 planarRefl = mix(fallbackRefl, planarSample, edgeFade);
 
         vec3 ptBounceRefl = planarRefl * (1.03 + 0.12 * (1.0 - NdotV)) + mix(uSkyHorizon, uSunColor, 0.2) * (0.04 * max(uSunIntensity, 0.12));
         vec3 chosenPlanar = mix(planarRefl, ptBounceRefl, uPtEnabled);
@@ -466,7 +511,10 @@ export function createWaterSystem(
 
         float alpha = mix(0.34, 0.985, clamp(smoothstep(0.0, 0.9, effectiveDepth) * 0.85 + fresnel * 0.35, 0.0, 1.0));
         if (uIsWinter > 0.5) {
-          alpha = 0.06;
+          // Dark icy water visible inside the open fishing hole (rest of lake is covered by solid iceMesh)
+          color = mix(color, vec3(0.03, 0.11, 0.16) * dayLight + reflSample * 0.35, 0.65);
+          color = mix(color, uFogColor, clamp(fogFactor, 0.0, 1.0));
+          alpha = 0.94;
         }
         gl_FragColor = vec4(color, alpha);
         #include <tonemapping_fragment>
@@ -560,7 +608,7 @@ export function createWaterSystem(
   }
 
   function setReflectionRes(res: number) {
-    const r = Math.max(128, Math.min(512, Math.round(res)));
+    const r = Math.max(128, Math.min(1024, Math.round(res)));
     if (r === reflRes) return;
     reflRes = r;
     reflectionRT.setSize(r, r);
@@ -586,6 +634,8 @@ export function createWaterSystem(
     moonIntensity: number;
     boatPos: THREE.Vector2;
     farBoatWake?: THREE.Vector4;
+    bobberPos?: THREE.Vector3;
+    lineEntry?: THREE.Vector4;
     cloudCoverage?: number;
     fogColor: THREE.Color;
     fogDensity: number;
@@ -609,6 +659,16 @@ export function createWaterSystem(
     uniforms.uMoonIntensity.value = params.moonIntensity;
     uniforms.uBoatPos.value.copy(params.boatPos);
     if (params.farBoatWake) uniforms.uFarBoatWake.value.copy(params.farBoatWake);
+    if (params.bobberPos) {
+      uniforms.uBobberPos.value.copy(params.bobberPos);
+    } else {
+      uniforms.uBobberPos.value.set(0, 0, 0);
+    }
+    if (params.lineEntry) {
+      uniforms.uLineEntry.value.copy(params.lineEntry);
+    } else {
+      uniforms.uLineEntry.value.set(0, 0, 0, 0);
+    }
     if (params.cloudCoverage !== undefined) uniforms.uCloudCoverage.value = params.cloudCoverage;
     uniforms.uFogColor.value.copy(params.fogColor);
     uniforms.uFogDensity.value = params.fogDensity;

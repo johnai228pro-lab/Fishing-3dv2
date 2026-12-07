@@ -780,21 +780,37 @@ export function makeCloudTexture(): THREE.CanvasTexture {
   const [c, ctx] = createCanvas(256, 128);
   ctx.clearRect(0, 0, 256, 128);
   const puffs = [
-    [76, 78, 44, 0.34],
-    [126, 60, 54, 0.44],
-    [176, 76, 46, 0.36],
-    [104, 82, 42, 0.3],
-    [154, 84, 40, 0.28],
+    [78, 72, 36, 0.36],
+    [126, 58, 44, 0.48],
+    [176, 70, 38, 0.38],
+    [104, 74, 34, 0.32],
+    [152, 74, 34, 0.3],
   ];
   for (const [px, py, pr, alpha] of puffs) {
-    const g = ctx.createRadialGradient(px, py, 4, px, py, pr);
+    const g = ctx.createRadialGradient(px, py, 3, px, py, pr);
     g.addColorStop(0, `rgba(248, 250, 254, ${alpha})`);
     g.addColorStop(0.55, `rgba(236, 242, 248, ${alpha * 0.48})`);
     g.addColorStop(1, 'rgba(220, 230, 244, 0)');
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, 256, 128);
   }
+  // Smooth radial edge fade to strictly zero alpha well inside the quad borders
+  ctx.globalCompositeOperation = 'destination-in';
+  ctx.save();
+  ctx.translate(128, 64);
+  ctx.scale(2, 1);
+  const edgeMask = ctx.createRadialGradient(0, 0, 10, 0, 0, 58);
+  edgeMask.addColorStop(0, 'rgba(0,0,0,1)');
+  edgeMask.addColorStop(0.55, 'rgba(0,0,0,0.86)');
+  edgeMask.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = edgeMask;
+  ctx.fillRect(-64, -64, 128, 128);
+  ctx.restore();
+  ctx.globalCompositeOperation = 'source-over';
+
   const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
@@ -1624,15 +1640,16 @@ export function applyTriplanarWet(mat: THREE.MeshStandardMaterial, o: TriplanarW
         vec3 tpP = vTpWP * uTpScale;
         float tpWet = 0.0;
         if (uTpWetBand > 0.0) {
-          float tpD = dot(vTpWP, uTpWetDir) - uTpWetOff;
+          float wetSwash = sin(uCausticsTime * 1.45 + vTpWP.x * 0.45 + vTpWP.z * 0.35) * 0.08;
+          float tpD = dot(vTpWP, uTpWetDir) - (uTpWetOff + wetSwash);
           tpWet = (1.0 - smoothstep(0.0, uTpWetBand, tpD)) * uTpWetAmt;
-          tpWet *= 0.72 + 0.28 * tpNoise(vTpWP.xz * 1.7 + vTpWP.y);
+          tpWet *= 0.76 + 0.24 * tpNoise(vTpWP.xz * 1.7 + vTpWP.y);
         }
         float tpMicro = tpNoise(vTpWP.xz * 9.0 + vTpWP.y * 3.1) * 0.6 + tpNoise(vTpWP.xz * 27.0 - vTpWP.y * 5.0) * 0.4;
         #ifdef USE_MAP
           diffuseColor *= tpSample(map, tpP, tpW);
         #endif
-        diffuseColor.rgb *= (0.92 + 0.16 * tpMicro) * mix(1.0, 0.5, tpWet);
+        diffuseColor.rgb *= (0.92 + 0.16 * tpMicro) * mix(1.0, 0.44, tpWet);
         if (uCloudCoverage > 0.01) {
           vec2 clP = vTpWP.xz * 0.042 + uCloudOffset;
           float clMask = tpNoise(clP) * 0.65 + tpNoise(clP * 2.2 + 3.1) * 0.35;
@@ -1647,7 +1664,7 @@ export function applyTriplanarWet(mat: THREE.MeshStandardMaterial, o: TriplanarW
           roughnessFactor *= tpSample(roughnessMap, tpP, tpW).g;
         #endif
         roughnessFactor = clamp(roughnessFactor + (tpMicro - 0.5) * 0.1, 0.04, 1.0);
-        roughnessFactor = mix(roughnessFactor, 0.12, tpWet);`
+        roughnessFactor = mix(roughnessFactor, 0.06, tpWet);`
       )
       .replace(
         '#include <normal_fragment_maps>',

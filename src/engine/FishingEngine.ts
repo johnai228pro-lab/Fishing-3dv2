@@ -22,12 +22,12 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import { LightProbeGenerator } from 'three/examples/jsm/lights/LightProbeGenerator.js';
 import { Sky } from 'three/examples/jsm/objects/Sky.js';
 import {
+  BOAT_BONUS,
   CALLER_SCRIPTS,
   FOODS,
   HOUSE_LEVELS,
   LOCATIONS,
   NOTIFICATIONS,
-  ROD_CAP,
   SEASONS,
   SHOP_CATALOG,
   SPECIES,
@@ -38,8 +38,11 @@ import {
   applyCatchToQuest,
   applyNeedDecay,
   buyHouseFurniture,
+  canEnterWaterFromShore,
   clampHousePosition,
   clampOutdoorPosition,
+  clampShopPosition,
+  clampSwimPosition,
   computeCastDistance,
   computeFishWeights,
   computeHouseBonuses,
@@ -49,8 +52,13 @@ import {
   computeWindDrift,
   computeWindSwayAngle,
   consumeFoodItem,
+  cookFishAtCampfire,
   findNearestInteractable,
+  findShopInteractable,
+  getFishBagCapacity,
+  getFishBagTotalValue,
   getLevel,
+  getMaxLineCapacity,
   getQualityProfile,
   gfxSettingsForQuality,
   nextGraphicsPreset,
@@ -60,10 +68,13 @@ import {
   pickSpeciesIndex,
   sanitizeFpsLimit,
   sanitizeGfxSettings,
+  sellAllFishBasket,
+  sellSingleFishFromBasket,
   shouldSpookFish,
   stepBuoyancy,
   stepFightPhysics,
   stepShoreNoise,
+  tryUseHousePc,
   upgradeHouseShell,
 } from '../game/rules';
 import type {
@@ -88,9 +99,12 @@ import type {
 import { soundEngine } from './audio';
 import { createHouseEnvironment } from './houseScene';
 import {
+  animateFlyingBirdRig,
   animatePlayerRig,
   buildFishermanCabin,
   buildFishMesh,
+  buildFlyingBirdRig,
+  buildHorizonVillage,
   buildMountainRidgeMesh,
   buildPineTreeGeometry,
   buildPlayerRig,
@@ -103,6 +117,8 @@ import {
   buildSpruceTreeGeometry,
   buildWillowTreeGeometry,
   stdMat,
+  type FlyingBirdRig,
+  type HorizonVillageRig,
   type PlayerRig,
   type RowboatRig,
 } from './models';
@@ -248,7 +264,7 @@ class ExposureEffect extends Effect {
 const SHADOW_MAP_SIZES = { low: 512, medium: 1024, high: 2048 } as const;
 
 const PHASE_HINT: Record<FishingPhase, string> = {
-  idle: 'WASD — ходьба · V — 1/3 лицо · Тяни экран — обзор · Зажми Пробел — заброс',
+  idle: 'WASD — ходьба · Shift — бег · V — 1/3 лицо · [F] Войти в воду · Зажми Пробел — заброс',
   charge: 'Наведи кольцо заброса и отпусти кнопку',
   fly: '',
   wait: 'Следи за поплавком · [R] Подтвичить наживку · Не шуми у берега!',
@@ -256,7 +272,7 @@ const PHASE_HINT: Record<FishingPhase, string> = {
   bite: 'КЛЮЁТ! Жми ПОДСЕЧЬ!',
   fight: 'Тяни [Пробел] · Отводи удилище [A / D] против рывков рыбы!',
   land: '',
-  shop: '',
+  shop: 'WASD — гулять по лавке Артура · [E] Витрина / продажа улова',
   house: 'WASD — гулять по дому · V — 1/3 лицо · [E] Действие',
 };
 
@@ -353,6 +369,20 @@ export class FishingEngine {
   private camFov = 58;
   private prevTension = 0.2;
   private sprayBurstCooldown = 0;
+  private autoDowngradeLevel: 0 | 1 | 2 | 3 = 0;
+  private autoFpsTime = 0;
+  private autoFpsFrames = 0;
+  private autoFpsCooldown = 2.5;
+  private dispFpsTime = 0;
+  private dispFpsFrames = 0;
+  private dispFps = 60;
+  private dispFrameMs = 16.7;
+  private dispDrawCalls = 0;
+  private readonly _bobberPosU = new THREE.Vector3(0, 0, 0);
+  private readonly _lineEntryU = new THREE.Vector4(0, 0, 0, 0);
+  private prevBobX = 0;
+  private prevBobZ = 0;
+  private lineMotionSmooth = 0;
 
   // World & time state
   private screen: 'title' | 'playing' = 'title';
@@ -384,6 +414,8 @@ export class FishingEngine {
   private dragClickT = 0;
   private bobY = 0;
   private bobVelY = 0;
+  private fishSweepX = 0;
+  private fishSweepVel = 0;
   private boatPitch = 0;
   private boatRoll = 0;
   private farBoatWakeT = 0;
@@ -425,11 +457,26 @@ export class FishingEngine {
   private inHouse = false;
   private shopTab: ShopCategory = 'rod';
 
-  // Free-roaming player state (pier, shoreline boardwalk, and house interior)
+  // Free-roaming player state (pier, shoreline boardwalk, shop interior, house interior, swimming/diving)
   private playerRig!: PlayerRig;
   private playerPos = new THREE.Vector3(0, 0.82, 3.2);
   private playerPitch = -0.12;
   private isOnPier = true;
+  private isSwimming = false;
+  private isDiving = false;
+  private diveInput = false;
+  private diveDepth = 0;
+  private oxygen = 100;
+  private swimSplashCd = 0;
+  private bubblePoints!: THREE.Points;
+  private bubblePos!: Float32Array;
+  private staminaRegenBoostT = 0;
+  private tiredDebuff = false;
+  private depthMeters = 0;
+  private bigFishChance = 0;
+  private shopPos = new THREE.Vector3(0, 0, 4.7);
+  private shopYaw = 0;
+  private shopPitch = -0.04;
   private housePos = new THREE.Vector3(0, 0, 4.1);
   private houseYaw = 0;
   private housePitch = -0.06;
@@ -451,7 +498,9 @@ export class FishingEngine {
   private inspectPitch = 0.14;
   private inspectDist = 2.65;
 
-  // Per-location landmark groups
+  // Per-location landmark groups & horizon village
+  private horizonVillage!: HorizonVillageRig;
+  private locLakeGrp!: THREE.Group;
   private locRiverGrp!: THREE.Group;
   private locDamGrp!: THREE.Group;
   private locBayGrp!: THREE.Group;
@@ -481,6 +530,7 @@ export class FishingEngine {
   private readonly _vLand0 = new THREE.Vector3();
   private readonly _vTmp = new THREE.Vector3();
   private readonly _cSky = new THREE.Color(0x8ec9ee);
+  private readonly _cUnderwater = new THREE.Color(0x0a4961);
   private readonly _c1 = new THREE.Color();
   private readonly _c2 = new THREE.Color();
   private readonly _cWater = new THREE.Color(0x115873);
@@ -597,6 +647,7 @@ export class FishingEngine {
   private causticsTex!: THREE.CanvasTexture;
   private iceMesh!: THREE.Mesh;
   private cracksGrp!: THREE.Group;
+  private iceHoleGrp!: THREE.Group;
   private xmasGrp!: THREE.Group;
   private xmasLight!: THREE.PointLight;
   private garlandBulbs: Array<{ m: THREE.Mesh; c: number; idx: number }> = [];
@@ -630,11 +681,15 @@ export class FishingEngine {
   private hotspot!: THREE.Group;
   private hsRing!: THREE.Mesh;
   private aimRing!: THREE.Mesh;
-  private flocks: Array<{ g: THREE.Group; birds: Array<{ lw: THREE.Mesh; rw: THREE.Mesh; ph: number }>; spd: number }> = [];
+  private flocks: Array<{
+    g: THREE.Group;
+    birds: Array<{ rig: FlyingBirdRig; ph: number; baseY: number }>;
+    spd: number;
+    glideOffset: number;
+  }> = [];
   private dragonflies: Array<{ g: THREE.Group; base: THREE.Vector3; ph: number }> = [];
   private gull!: THREE.Group;
-  private gWingL!: THREE.Mesh;
-  private gWingR!: THREE.Mesh;
+  private gullRig!: FlyingBirdRig;
   private shoreFish: Array<{ g: THREE.Group; phase: number; speed: number; baseZ: number }> = [];
   private rainPoints!: THREE.Points;
   private snowPoints!: THREE.Points;
@@ -961,8 +1016,10 @@ export class FishingEngine {
       side: THREE.BackSide,
       depthWrite: false,
       fog: false,
+      precision: 'highp',
       uniforms: this.skyUniforms,
       vertexShader: `
+        precision highp float;
         varying vec3 vPos;
         void main() {
           vPos = normalize(position);
@@ -970,6 +1027,7 @@ export class FishingEngine {
         }
       `,
       fragmentShader: `
+        precision highp float;
         varying vec3 vPos;
         uniform float uTime, uWindDir, uDetail, nightAmt, overcast;
         uniform vec3 topColor, midColor, horizonColor, cloudColor, cloudLitColor, sunDir, moonDir, sunCol;
@@ -1101,6 +1159,26 @@ export class FishingEngine {
       depthWrite: false,
       fog: true,
     });
+    this.cloudMat.precision = 'highp';
+    this.cloudMat.onBeforeCompile = (shader) => {
+      shader.vertexShader =
+        `varying vec2 vCloudUv;\n` +
+        shader.vertexShader.replace(
+          '#include <uv_vertex>',
+          `#include <uv_vertex>\nvCloudUv = uv;`
+        );
+      shader.fragmentShader =
+        `precision highp float;\nvarying vec2 vCloudUv;\n` +
+        shader.fragmentShader.replace(
+          '#include <map_fragment>',
+          `#include <map_fragment>
+          float cloudEdgeDist = length((vCloudUv - 0.5) * vec2(2.0, 2.08));
+          float cloudRadialFade = 1.0 - smoothstep(0.42, 0.94, cloudEdgeDist);
+          diffuseColor.a *= cloudRadialFade * cloudRadialFade;
+          if (diffuseColor.a < 0.004) discard;`
+        );
+    };
+    this.cloudMat.customProgramCacheKey = () => 'cloud-radial-highp-v1';
     for (let i = 0; i < 12; i++) {
       const sp = new THREE.Sprite(this.cloudMat);
       const scaleW = 46 + Math.random() * 44;
@@ -1278,58 +1356,134 @@ export class FishingEngine {
     this.causticsPlane.visible = false;
     this.scene.add(this.causticsPlane);
 
-    // Winter ice sheet (frosted teal-blue ice with mottled frost texture)
+    // Winter ice sheet: solid frozen lake surface with realistic fractures + open fishing hole (прорубь) at (0, -7.5)
     const iceCv = document.createElement('canvas');
-    iceCv.width = 256;
-    iceCv.height = 256;
+    iceCv.width = 512;
+    iceCv.height = 512;
     const iceCtx = iceCv.getContext('2d')!;
-    iceCtx.fillStyle = '#9ccbdc';
-    iceCtx.fillRect(0, 0, 256, 256);
-    for (let i = 0; i < 260; i++) {
-      const x = Math.random() * 256;
-      const y = Math.random() * 256;
-      const r = 6 + Math.random() * 26;
+    iceCtx.fillStyle = '#9ac8da';
+    iceCtx.fillRect(0, 0, 512, 512);
+    for (let i = 0; i < 420; i++) {
+      const x = Math.random() * 512;
+      const y = Math.random() * 512;
+      const r = 10 + Math.random() * 44;
       const g = iceCtx.createRadialGradient(x, y, 0, x, y, r);
-      const frost = Math.random() < 0.55;
-      g.addColorStop(0, frost ? 'rgba(235,246,252,0.34)' : 'rgba(70,130,160,0.22)');
+      const frost = Math.random() < 0.58;
+      g.addColorStop(0, frost ? 'rgba(232,245,252,0.34)' : 'rgba(58,118,148,0.24)');
       g.addColorStop(1, 'rgba(255,255,255,0)');
       iceCtx.fillStyle = g;
       iceCtx.fillRect(x - r, y - r, r * 2, r * 2);
     }
+    // Fine subsurface ice fracture lines baked into ice texture
+    for (let f = 0; f < 36; f++) {
+      iceCtx.beginPath();
+      let fx = Math.random() * 512;
+      let fy = Math.random() * 512;
+      let ang = Math.random() * Math.PI * 2;
+      iceCtx.moveTo(fx, fy);
+      for (let s = 0; s < 5; s++) {
+        ang += (Math.random() - 0.5) * 0.7;
+        fx += Math.cos(ang) * (14 + Math.random() * 24);
+        fy += Math.sin(ang) * (14 + Math.random() * 24);
+        iceCtx.lineTo(fx, fy);
+      }
+      iceCtx.strokeStyle = f % 2 === 0 ? 'rgba(238,251,255,0.42)' : 'rgba(42,95,122,0.3)';
+      iceCtx.lineWidth = 1 + Math.random() * 1.4;
+      iceCtx.stroke();
+    }
     const iceTex = new THREE.CanvasTexture(iceCv);
     iceTex.colorSpace = THREE.SRGBColorSpace;
     iceTex.wrapS = iceTex.wrapT = THREE.RepeatWrapping;
-    iceTex.repeat.set(14, 14);
+    iceTex.repeat.set(0.11, 0.11);
+
+    const iceShape = new THREE.Shape();
+    iceShape.moveTo(-120, -120);
+    iceShape.lineTo(120, -120);
+    iceShape.lineTo(120, 120);
+    iceShape.lineTo(-120, 120);
+    iceShape.closePath();
+    // Shape +Y maps to -Z after rotateX(-PI/2), so hole at (0, 7.5) lands at world (0, 0, -7.5) in front of the pier
+    const holePath = new THREE.Path();
+    holePath.absarc(0, 7.5, 2.65, 0, Math.PI * 2, true);
+    iceShape.holes.push(holePath);
+    const iceGeo = new THREE.ShapeGeometry(iceShape, 40);
+    iceGeo.rotateX(-Math.PI / 2);
+
     this.iceMesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(240, 240),
+      iceGeo,
       new THREE.MeshPhysicalMaterial({
-        color: 0xd2e6ee,
+        color: 0xd4eaf3,
         map: iceTex,
-        roughness: 0.22,
+        roughness: 0.17,
         metalness: 0.0,
         transparent: true,
-        opacity: 0.86,
-        clearcoat: 0.6,
-        clearcoatRoughness: 0.25,
-        depthWrite: false,
+        opacity: 0.96,
+        clearcoat: 0.84,
+        clearcoatRoughness: 0.15,
+        depthWrite: true,
       })
     );
-    this.iceMesh.rotation.x = -Math.PI / 2;
-    this.iceMesh.position.y = 0.08;
+    this.iceMesh.position.y = 0.09;
+    this.iceMesh.receiveShadow = true;
     this.iceMesh.visible = false;
     this.scene.add(this.iceMesh);
 
+    // Chipped ice-hole rim (прорубь) + auger & ice-fishing props at (0, 0.09, -7.5)
+    this.iceHoleGrp = new THREE.Group();
+    this.iceHoleGrp.position.set(0, 0.09, -7.5);
+    const holeRimMat = new THREE.MeshPhysicalMaterial({
+      color: 0xc8e7f4,
+      roughness: 0.18,
+      clearcoat: 0.9,
+      clearcoatRoughness: 0.12,
+      side: THREE.DoubleSide,
+    });
+    const holeWall = new THREE.Mesh(new THREE.CylinderGeometry(2.65, 2.74, 0.24, 36, 1, true), holeRimMat);
+    holeWall.position.y = -0.11;
+    this.iceHoleGrp.add(holeWall);
+    const rimSnowMat = enableEonDiffuse(
+      new THREE.MeshPhysicalMaterial({ color: 0xc2d8eb, roughness: 0.88, metalness: 0 }),
+      0.92
+    );
+    for (let i = 0; i < 24; i++) {
+      const a = (i / 24) * Math.PI * 2 + (Math.random() - 0.5) * 0.15;
+      const r = 2.76 + Math.random() * 0.34;
+      const chunk = new THREE.Mesh(
+        new THREE.DodecahedronGeometry(0.18 + Math.random() * 0.16, 0),
+        i % 3 === 0 ? rimSnowMat : holeRimMat
+      );
+      chunk.position.set(Math.cos(a) * r, 0.03, Math.sin(a) * r);
+      chunk.scale.set(1.25, 0.45 + Math.random() * 0.35, 1.15);
+      chunk.rotation.set(Math.random(), Math.random() * 3, Math.random());
+      chunk.castShadow = true;
+      chunk.receiveShadow = true;
+      this.iceHoleGrp.add(chunk);
+    }
+    // Ice-fishing bucket & red hand auger beside the hole
+    const iceBucket = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.18, 0.34, 12), stdMat(0x285f8c, 0.55));
+    iceBucket.position.set(2.95, 0.18, 0.55);
+    iceBucket.castShadow = true;
+    const augerShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.95, 8), stdMat(0xb82b24, 0.4, 0.4));
+    augerShaft.position.set(3.25, 0.45, 0.15);
+    augerShaft.rotation.z = 0.24;
+    augerShaft.castShadow = true;
+    this.iceHoleGrp.add(iceBucket, augerShaft);
+    this.iceHoleGrp.visible = false;
+    this.scene.add(this.iceHoleGrp);
+
     this.cracksGrp = new THREE.Group();
-    const crackMat = new THREE.LineBasicMaterial({ color: 0xeafbff, transparent: true, opacity: 0.6 });
-    for (let c = 0; c < 18; c++) {
+    const crackMat = new THREE.LineBasicMaterial({ color: 0xe6f8ff, transparent: true, opacity: 0.65 });
+    for (let c = 0; c < 26; c++) {
       const pts: THREE.Vector3[] = [];
-      let px = (Math.random() - 0.5) * 90;
-      let pz = (Math.random() - 0.5) * 90;
-      const a = Math.random() * Math.PI * 2;
-      for (let j = 0; j < 5; j++) {
-        px += Math.cos(a + j * 0.48) * (2 + Math.random() * 5);
-        pz += Math.sin(a + j * 0.48) * (2 + Math.random() * 5);
-        pts.push(new THREE.Vector3(px, 0.1, pz));
+      const fromHole = c < 10;
+      const startAngle = (c / 10) * Math.PI * 2 + Math.random() * 0.3;
+      let px = fromHole ? Math.cos(startAngle) * 2.75 : (Math.random() - 0.5) * 90;
+      let pz = fromHole ? -7.5 + Math.sin(startAngle) * 2.75 : (Math.random() - 0.5) * 90;
+      const a = fromHole ? startAngle : Math.random() * Math.PI * 2;
+      for (let j = 0; j < 6; j++) {
+        pts.push(new THREE.Vector3(px, 0.102, pz));
+        px += Math.cos(a + (j % 2 ? 0.34 : -0.28)) * (2.2 + Math.random() * 4.5);
+        pz += Math.sin(a + (j % 2 ? 0.34 : -0.28)) * (2.2 + Math.random() * 4.5);
       }
       this.cracksGrp.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), crackMat));
     }
@@ -2110,10 +2264,33 @@ export class FishingEngine {
     this.scene.add(this.tentGroup);
 
     // =========================================================================
-    // Per-Location Signature 3D Landmarks
+    // Far Horizon Village, Cottages, Jetties & Headland Lighthouse
     // =========================================================================
-    // 1. Mountain River cliffs & granite boulders
+    this.horizonVillage = buildHorizonVillage();
+    this.scene.add(this.horizonVillage.group);
+
+    // =========================================================================
+    // Per-Location Signature 3D Landmarks & Shore Props
+    // =========================================================================
+    // 0. Forest Lake: weathered side walkways, fallen pine log & quiet reed cove
+    this.locLakeGrp = new THREE.Group();
+    const oldWalkway = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.12, 4.8), woodMat);
+    oldWalkway.position.set(11.6, 0.42, 4.6);
+    oldWalkway.rotation.y = -0.35;
+    oldWalkway.castShadow = true;
+    const fallenLog = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.36, 4.6, 8).rotateZ(Math.PI / 2), stdMat(0x4b3524, 0.92));
+    fallenLog.position.set(-10.8, 0.42, 6.2);
+    fallenLog.rotation.y = 0.42;
+    fallenLog.castShadow = true;
+    this.locLakeGrp.add(oldWalkway, fallenLog);
+    this.scene.add(this.locLakeGrp);
+
+    // 1. Mountain River cliffs, footbridge & granite boulders
     this.locRiverGrp = new THREE.Group();
+    const riverBridge = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.14, 5.2), woodMat);
+    riverBridge.position.set(-10.5, 0.55, 3.8);
+    riverBridge.rotation.y = 0.25;
+    this.locRiverGrp.add(riverBridge);
     const cliffMat = stoneMat;
     for (const [cx, cz, sx, sy, sz] of [
       [-32, -30, 12, 14, 16],
@@ -2314,7 +2491,7 @@ export class FishingEngine {
       }),
       0.86
     );
-    // GPU vertex-displacement wind sway on reeds & cattails
+    // GPU vertex-displacement wind sway on reeds & cattails with rolling gusts
     this.reedMat.onBeforeCompile = (shader) => {
       shader.uniforms.uTime = this.reedShaderUniforms.uTime;
       shader.uniforms.uWind = this.reedShaderUniforms.uWind;
@@ -2325,13 +2502,20 @@ export class FishingEngine {
           '#include <begin_vertex>',
           `#include <begin_vertex>
           float reedH = clamp(position.y / 2.15, 0.0, 1.0);
+          float reedBend = reedH * reedH * (1.15 - 0.15 * reedH);
           float phase = 0.0;
+          vec2 reedXZ = vec2(0.0);
           #ifdef USE_INSTANCING
-            phase = instanceMatrix[3][0] * 0.45 + instanceMatrix[3][2] * 0.35;
+            reedXZ = vec2(instanceMatrix[3][0], instanceMatrix[3][2]);
+            phase = reedXZ.x * 0.45 + reedXZ.y * 0.35;
           #endif
-          float swayAmt = (0.045 + uWind * 0.22) * reedH * reedH;
-          transformed.x += (uWindDir * uWind * 0.24 * reedH * reedH) + sin(uTime * 2.1 + phase + position.y * 0.8) * swayAmt;
-          transformed.z += cos(uTime * 1.65 + phase * 1.3) * swayAmt * 0.65;
+          float reedGust = 0.6 + 0.4 * sin(uTime * 0.72 - reedXZ.x * 0.11 * uWindDir - reedXZ.y * 0.07);
+          float swayAmt = (0.04 + uWind * 0.22 * reedGust) * reedBend;
+          float rDx = (uWindDir * uWind * 0.22 * reedGust * reedBend) + sin(uTime * 1.9 + phase + position.y * 0.75) * swayAmt;
+          float rDz = cos(uTime * 1.55 + phase * 1.3) * swayAmt * 0.65;
+          transformed.x += rDx;
+          transformed.z += rDz;
+          transformed.y -= (rDx * rDx + rDz * rDz) * 0.18;
           `
         );
     };
@@ -2343,7 +2527,7 @@ export class FishingEngine {
       o.rotation.set((Math.random() - 0.5) * 0.2, Math.random() * 6.28, (Math.random() - 0.5) * 0.2);
     });
 
-    // Shoreline grass tufts: one InstancedMesh with GPU wind sway + EON diffuse
+    // Shoreline grass tufts: one InstancedMesh with rolling GPU wind gusts + EON diffuse
     this.grassMat = enableEonDiffuse(
       new THREE.MeshPhysicalMaterial({
         color: 0x5c8c3a,
@@ -2363,13 +2547,20 @@ export class FishingEngine {
           '#include <begin_vertex>',
           `#include <begin_vertex>
           float gH = clamp(position.y / 0.9, 0.0, 1.0);
+          float gBend = gH * gH;
           float gPh = 0.0;
+          vec2 gXZ = vec2(0.0);
           #ifdef USE_INSTANCING
-            gPh = instanceMatrix[3][0] * 0.9 + instanceMatrix[3][2] * 0.7;
+            gXZ = vec2(instanceMatrix[3][0], instanceMatrix[3][2]);
+            gPh = gXZ.x * 0.9 + gXZ.y * 0.7;
           #endif
-          float gSway = (0.03 + uWind * 0.16) * gH * gH;
-          transformed.x += (uWindDir * uWind * 0.18 * gH * gH) + sin(uTime * 2.6 + gPh) * gSway;
-          transformed.z += cos(uTime * 2.1 + gPh * 1.4) * gSway * 0.7;
+          float gGust = 0.55 + 0.45 * sin(uTime * 0.85 - gXZ.x * 0.14 * uWindDir - gXZ.y * 0.09);
+          float gSway = (0.028 + uWind * 0.16 * gGust) * gBend;
+          float gDx = (uWindDir * uWind * 0.18 * gGust * gBend) + sin(uTime * 2.4 + gPh) * gSway + sin(uTime * 4.3 + gPh * 1.7) * gSway * 0.18;
+          float gDz = cos(uTime * 1.95 + gPh * 1.4) * gSway * 0.7;
+          transformed.x += gDx;
+          transformed.z += gDz;
+          transformed.y -= (gDx * gDx + gDz * gDz) * 0.25;
           `
         );
     };
@@ -2397,7 +2588,7 @@ export class FishingEngine {
       }),
       0.9
     );
-    // GPU vertex-displacement wind sway for pines, spruces & willows (canopy moves, trunk stays rooted)
+    // GPU vertex-displacement wind sway for pines, spruces & willows (rolling gusts + soft branch flutter)
     this.pineMat.onBeforeCompile = (shader) => {
       shader.uniforms.uTime = this.reedShaderUniforms.uTime;
       shader.uniforms.uWind = this.reedShaderUniforms.uWind;
@@ -2408,13 +2599,22 @@ export class FishingEngine {
           '#include <begin_vertex>',
           `#include <begin_vertex>
           float treeH = clamp(position.y / 10.0, 0.0, 1.0);
+          float treeBend = treeH * treeH * (1.1 - 0.1 * treeH);
+          float branchMask = clamp(length(position.xz) / 1.8, 0.0, 1.0);
           float treePh = 0.0;
+          vec2 treeXZ = vec2(0.0);
           #ifdef USE_INSTANCING
-            treePh = instanceMatrix[3][0] * 0.21 + instanceMatrix[3][2] * 0.17;
+            treeXZ = vec2(instanceMatrix[3][0], instanceMatrix[3][2]);
+            treePh = treeXZ.x * 0.21 + treeXZ.y * 0.17;
           #endif
-          float treeSway = (0.025 + uWind * 0.11) * treeH * treeH;
-          transformed.x += (uWindDir * uWind * 0.14 * treeH * treeH) + sin(uTime * 1.2 + treePh) * treeSway + sin(uTime * 3.1 + treePh * 1.9 + position.y) * treeSway * 0.25;
-          transformed.z += cos(uTime * 0.95 + treePh * 1.3) * treeSway * 0.7;
+          float treeGust = 0.58 + 0.42 * sin(uTime * 0.55 - treeXZ.x * 0.05 * uWindDir - treeXZ.y * 0.04);
+          float treeSway = (0.022 + uWind * 0.115 * treeGust) * treeBend;
+          float branchFlutter = sin(uTime * 2.9 + treePh * 1.9 + position.y * 0.85 + position.x) * treeSway * 0.28 * branchMask;
+          float tDx = (uWindDir * uWind * 0.14 * treeGust * treeBend) + sin(uTime * 1.12 + treePh) * treeSway + branchFlutter;
+          float tDz = cos(uTime * 0.92 + treePh * 1.3) * treeSway * 0.7 + cos(uTime * 2.5 + position.z) * treeSway * 0.16 * branchMask;
+          transformed.x += tDx;
+          transformed.z += tDz;
+          transformed.y -= (tDx * tDx + tDz * tDz) * 0.06;
           `
         );
     };
@@ -2754,44 +2954,30 @@ export class FishingEngine {
       this.dragonflies.push({ g: df, base, ph: Math.random() * 6.28 });
     }
 
-    // Bird flocks
-    const bMat = stdMat(0x1b2632, 0.75);
-    bMat.side = THREE.DoubleSide;
+    // Detailed 3D bird flocks (seagulls & wild ducks with sculpted bodies, heads, beaks, tails & 2-joint wings)
     for (let f = 0; f < 3; f++) {
       const fgr = new THREE.Group();
-      const birds: Array<{ lw: THREE.Mesh; rw: THREE.Mesh; ph: number }> = [];
+      const birds: Array<{ rig: FlyingBirdRig; ph: number; baseY: number }> = [];
+      const variant = f === 1 ? 'duck' : 'gull';
       for (let bi = 0; bi < 5; bi++) {
-        const b = new THREE.Group();
-        const lw = new THREE.Mesh(new THREE.PlaneGeometry(0.46, 0.14), bMat);
-        lw.position.x = -0.23;
-        const rw = new THREE.Mesh(new THREE.PlaneGeometry(0.46, 0.14), bMat);
-        rw.position.x = 0.23;
-        b.add(lw, rw);
-        b.position.set((bi - 2) * 0.78, Math.abs(bi - 2) * 0.18, -Math.abs(bi - 2) * 0.65);
-        fgr.add(b);
-        birds.push({ lw, rw, ph: bi * 0.6 });
+        const rig = buildFlyingBirdRig(variant);
+        const sc = (variant === 'gull' ? 1.25 : 1.15) + (bi === 2 ? 0.15 : 0);
+        rig.group.scale.setScalar(sc);
+        const baseY = Math.abs(bi - 2) * 0.35;
+        rig.group.position.set(-Math.abs(bi - 2) * 0.95, baseY, (bi - 2) * 1.15);
+        fgr.add(rig.group);
+        birds.push({ rig, ph: bi * 0.72 + f * 1.1, baseY });
       }
-      fgr.position.set(-40 - f * 25, 13 + f * 3.5, -24 - f * 12);
+      fgr.position.set(-40 - f * 25, 13.5 + f * 3.8, -22 - f * 12);
       this.scene.add(fgr);
-      this.flocks.push({ g: fgr, birds, spd: 4.5 + f * 1.2 });
+      this.flocks.push({ g: fgr, birds, spd: 4.6 + f * 1.25, glideOffset: f * 2.1 });
     }
 
-    // Pier seagull
-    this.gull = new THREE.Group();
-    const gBody = new THREE.Mesh(new THREE.SphereGeometry(0.14, 10, 8), stdMat(0xf4f7fa, 0.6));
-    gBody.scale.set(1, 0.85, 1.5);
-    this.gull.add(gBody);
-    const gHead = new THREE.Mesh(new THREE.SphereGeometry(0.085, 10, 8), stdMat(0xffffff, 0.5));
-    gHead.position.set(0, 0.13, 0.15);
-    this.gull.add(gHead);
-    const gBeak = new THREE.Mesh(new THREE.ConeGeometry(0.028, 0.12, 6).rotateX(Math.PI / 2), stdMat(0xf5a623, 0.5));
-    gBeak.position.set(0, 0.12, 0.25);
-    this.gull.add(gBeak);
-    this.gWingL = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.03, 0.12), stdMat(0xbec8d2, 0.7));
-    this.gWingL.position.set(-0.18, 0.04, 0);
-    this.gWingR = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.03, 0.12), stdMat(0xbec8d2, 0.7));
-    this.gWingR.position.set(0.18, 0.04, 0);
-    this.gull.add(this.gWingL, this.gWingR);
+    // Pier seagull (3D rigged)
+    this.gullRig = buildFlyingBirdRig('gull');
+    this.gull = this.gullRig.group;
+    this.gull.scale.setScalar(1.05);
+    this.gull.rotation.y = Math.PI * 0.45;
     this.gull.position.set(-1.32, 1.54, 1.2);
     this.gull.visible = false;
     dockGroup.add(this.gull);
@@ -2868,6 +3054,32 @@ export class FishingEngine {
       this.scene.add(m);
       this.rips.push(m);
     }
+
+    // Underwater diving air bubbles
+    const BN = 60;
+    const bg = new THREE.BufferGeometry();
+    this.bubblePos = new Float32Array(BN * 3);
+    for (let i = 0; i < BN; i++) {
+      this.bubblePos[i * 3] = (Math.random() - 0.5) * 8;
+      this.bubblePos[i * 3 + 1] = -3 + Math.random() * 2.8;
+      this.bubblePos[i * 3 + 2] = (Math.random() - 0.5) * 8;
+    }
+    bg.setAttribute('position', new THREE.BufferAttribute(this.bubblePos, 3));
+    this.bubblePoints = new THREE.Points(
+      bg,
+      new THREE.PointsMaterial({
+        size: 0.14,
+        map: this.particleTex,
+        alphaTest: 0.02,
+        color: 0xcff6ff,
+        transparent: true,
+        opacity: 0.72,
+        depthWrite: false,
+      })
+    );
+    this.bubblePoints.visible = false;
+    this.bubblePoints.frustumCulled = false;
+    this.scene.add(this.bubblePoints);
   }
 
   private buildFishingProps() {
@@ -2887,10 +3099,10 @@ export class FishingEngine {
     this.scene.add(this.bob);
 
     this.lineGeo = new THREE.BufferGeometry();
-    this.lineGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(25 * 3), 3));
+    this.lineGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(33 * 3), 3));
     this.lineMesh = new THREE.Line(
       this.lineGeo,
-      new THREE.LineBasicMaterial({ color: 0xdff2ff, transparent: true, opacity: 0.78 })
+      new THREE.LineBasicMaterial({ color: 0xe6f6ff, transparent: true, opacity: 0.82 })
     );
     this.lineMesh.frustumCulled = false;
     this.lineMesh.visible = false;
@@ -2930,11 +3142,14 @@ export class FishingEngine {
 
   private syncGearVisuals() {
     this.rodRig.rodBlankMat.color.set(
-      [0x22262c, 0x276b9a, 0xb77b2e, 0xd7e2e8][this.save.rod] ?? 0xd7e2e8
+      [0x22262c, 0x276b9a, 0xb77b2e, 0xd7e2e8, 0x70d8ff][this.save.rod] ?? 0xd7e2e8
     );
     this.bobBodyMat.color.set(
       [0xee3333, 0xffcc33, 0x42c8e8, 0xfff4d0][this.save.float] ?? 0xfff4d0
     );
+    if (this.shoreBoat?.group) {
+      this.shoreBoat.group.scale.setScalar(0.95 + (this.save.boat || 0) * 0.09);
+    }
   }
 
   private applyEnvironment() {
@@ -3028,8 +3243,10 @@ export class FishingEngine {
     this._cDeep.copy(this._cWater).multiplyScalar(0.32);
 
     this.iceMesh.visible = w;
+    this.iceHoleGrp.visible = w;
     this.cracksGrp.visible = w;
     this.causticsPlane.visible = false;
+    this.farBoat.visible = !w;
     this.xmasGrp.visible = w;
     this.winterDockGrp.visible = w;
     this.winterShoreGrp.visible = w;
@@ -3046,6 +3263,7 @@ export class FishingEngine {
     (this.rainPoints.material as THREE.PointsMaterial).color.setHex(w ? 0xffffff : 0xbfd0e0);
     (this.rainPoints.material as THREE.PointsMaterial).size = w ? 0.28 : 0.2;
 
+    this.locLakeGrp.visible = this.save.loc === 0;
     this.locRiverGrp.visible = this.save.loc === 1;
     this.locDamGrp.visible = this.save.loc === 2;
     this.locBayGrp.visible = this.save.loc === 3;
@@ -3067,13 +3285,13 @@ export class FishingEngine {
 
   /** Triplanar mapping + wet waterline strip + Voronoi underwater caustics + cloud shadows. */
   private setupTerrainShading() {
-    const bank = { wetOffset: -0.35, wetBand: 0.75, scale: 0.2 };
+    const bank = { wetOffset: -0.32, wetBand: 0.95, scale: 0.2 };
     this._tpWet.push(
       applyTriplanarWet(this.leftBankMat, bank),
       applyTriplanarWet(this.rightBankMat, bank),
-      applyTriplanarWet(this.beachMat, { wetDir: new THREE.Vector3(0, 0, 1), wetOffset: 7.0, wetBand: 2.6, scale: 0.24 }),
-      applyTriplanarWet(this.rockMat, { wetOffset: -0.3, wetBand: 0.65, scale: 0.35 }),
-      applyTriplanarWet(this.stoneMat, { wetOffset: -0.3, wetBand: 0.6, scale: 0.3 }),
+      applyTriplanarWet(this.beachMat, { wetDir: new THREE.Vector3(0, 0, 1), wetOffset: 7.0, wetBand: 3.2, scale: 0.24 }),
+      applyTriplanarWet(this.rockMat, { wetOffset: -0.25, wetBand: 0.8, scale: 0.35 }),
+      applyTriplanarWet(this.stoneMat, { wetOffset: -0.25, wetBand: 0.75, scale: 0.3 }),
       applyTriplanarWet(this.ringMat, { wetBand: 0, scale: 0.09, caustics: false })
     );
     applyUnderwaterCaustics(this.seabedMat);
@@ -3099,17 +3317,27 @@ export class FishingEngine {
     return this.save.gfxMode === 'pt';
   }
 
+  private isN8aoActive(): boolean {
+    const g = this.save.gfx;
+    return this.autoDowngradeLevel < 1 && this.isRtEnabled() && g.ao !== 'off' && g.aoIntensity > 0.01;
+  }
+
+  private effectiveAaMode(): 'off' | 'fxaa' | 'smaa' {
+    const aa = this.save.gfx.aa;
+    if (aa === 'smaa' && this.autoDowngradeLevel >= 3) return 'off';
+    return aa;
+  }
+
   private isComposerActive(): boolean {
     if (this.isSoftwareGl || !this.composer) return false;
     // Fast path: with N8AO and Bloom off (and no AA / grading picked) the scene goes straight to the screen via
-    // renderer.render() + AgX tone mapping: no HalfFloat buffers, no multi-pass chain. Exposure is applied by
-    // renderer.toneMappingExposure on that path, so it does not need the composer either.
+    // renderer.render() + AgX tone mapping: no HalfFloat buffers, no multi-pass chain.
     const g = this.save.gfx;
     const rt = this.isRtEnabled();
     return (
-      (rt && g.ao !== 'off' && g.aoIntensity > 0.01) ||
+      this.isN8aoActive() ||
       (rt && g.bloom > 0.005 && this.save.bloom) ||
-      g.aa !== 'off' ||
+      this.effectiveAaMode() !== 'off' ||
       g.grading !== 'natural' ||
       Math.abs(g.saturation - 1) > 0.01 ||
       Boolean(this.inspectFish)
@@ -3117,9 +3345,9 @@ export class FishingEngine {
   }
 
   /**
-   * Pixel ratio from Render Scale. At the default 1.15x this is min(devicePixelRatio, 1.25).
-   * Phones / WebView: capped at 1.0 on «Низкая»/«Средняя» and at 1.25 otherwise, so a 1.5K–2K screen never
-   * floods the tile-GPU memory bus; the Render Scale slider can only lower the ratio below that cap.
+   * Pixel ratio from Render Scale.
+   * On mobile: Medium/Low stay at <=1.0x for battery/smoothness, High allows 1.4x, Ultra allows 1.5x–1.6x,
+   * and Max/Custom unlock up to 2.0x when the user raises the Render Scale slider manually.
    */
   private computePixelRatio(): number {
     if (this.isSoftwareGl) return 1;
@@ -3127,8 +3355,12 @@ export class FishingEngine {
     const scale = this.save.gfx.renderScale / 1.15;
     if (this.isMobile) {
       const q = this.save.gfxQuality ?? 'medium';
-      const cap = q === 'low' || q === 'medium' ? 1.0 : 1.25;
-      return Math.min(cap, Math.max(0.5, Math.min(dpr, cap) * scale));
+      if (q === 'low' || q === 'medium') {
+        return Math.min(1.0, Math.max(0.5, Math.min(dpr, 1.0) * scale));
+      }
+      const cap = q === 'high' ? 1.4 : q === 'ultra' ? 1.6 : 2.0;
+      const baseDpr = q === 'max' || q === 'custom' ? Math.min(dpr, 1.4) : Math.min(dpr, 1.25);
+      return Math.min(cap, Math.max(0.5, baseDpr * scale));
     }
     return Math.min(2.5, Math.max(0.5, Math.min(dpr, 1.25) * scale));
   }
@@ -3151,6 +3383,7 @@ export class FishingEngine {
       this.reflectionHide = [
         this.rodRig.pivot,
         this.iceMesh,
+        this.iceHoleGrp,
         this.aimRing,
         this.grassIM,
         this.flies,
@@ -3166,7 +3399,7 @@ export class FishingEngine {
   private syncN8aoSettings(inRoom: boolean) {
     if (!this.n8aoPass) return;
     const g = this.save.gfx;
-    const on = this.isComposerActive() && this.isRtEnabled() && g.ao !== 'off' && g.aoIntensity > 0.01;
+    const on = this.isComposerActive() && this.isN8aoActive();
     this.n8aoPass.enabled = on;
     if (!on) return;
     const cfg = this.n8aoPass.configuration;
@@ -3237,11 +3470,12 @@ export class FishingEngine {
     if (this.vignetteEffect) {
       this.vignetteEffect.darkness = inRoom ? 0.14 : profile.vignetteOpacity;
     }
+    const aaMode = this.effectiveAaMode();
     if (this.smaaPass) {
-      this.smaaPass.enabled = composerActive && gfx.aa === 'smaa';
+      this.smaaPass.enabled = composerActive && aaMode === 'smaa';
     }
     if (this.fxaaPass) {
-      this.fxaaPass.enabled = composerActive && gfx.aa === 'fxaa';
+      this.fxaaPass.enabled = composerActive && aaMode === 'fxaa';
     }
     if (this.exposureEffect) {
       this.exposureEffect.exposureUniform.value = gfx.exposure;
@@ -3267,7 +3501,8 @@ export class FishingEngine {
       this.rebuildProceduralTextures(q);
     }
 
-    this.godRays.visible = this.save.godRays && rtOn && profile.godRaysAllowed && !inRoom;
+    const godRaysAllowed = this.autoDowngradeLevel < 2;
+    this.godRays.visible = this.save.godRays && rtOn && profile.godRaysAllowed && godRaysAllowed && !inRoom;
     this.causticsPlane.visible = false;
     if (!inRoom) {
       this.scene.environment = this.dynamicEnvTex ?? this.roomEnvTex;
@@ -3278,8 +3513,7 @@ export class FishingEngine {
     this.shopEnv?.setPtMode(ptOn);
     this.houseEnv?.syncState(this.save.house, this.save.season, ptOn);
     if (this.water) {
-      // Phones: the real mirror pass is always a small 256x256 target (refreshed every 2nd frame in water.ts)
-      this.water.setReflectionRes(this.isMobile ? 256 : gfx.reflectionRes);
+      this.water.setReflectionRes(gfx.reflectionRes);
       const wantPlanar = gfx.waterReflections === 'planar';
       this.water.setReflectionMode(gfx.waterReflections === 'basic' ? 0 : wantPlanar && rtOn ? 2 : 1);
       this.water.resize(w, h, this.isSoftwareGl, q);
@@ -3396,6 +3630,7 @@ export class FishingEngine {
 
   private tipPos(out: THREE.Vector3): THREE.Vector3 {
     this.cam.updateMatrixWorld(true);
+    this.rodRig.pivot.updateMatrixWorld(true);
     this.playerRig.group.updateMatrixWorld(true);
     out.set(0, 0, 0);
     if (this.save.cameraView === 'third' && !this.inHouse && !this.inShop && !this.inspectFish) {
@@ -3404,14 +3639,35 @@ export class FishingEngine {
     return this.rodRig.rodTipObj.localToWorld(out);
   }
 
-  private drawLine(a: THREE.Vector3, b: THREE.Vector3, sag: number) {
-    // Smooth CatmullRomCurve3 slack/tension curve with zero per-frame allocations
+  private drawLine(a: THREE.Vector3, b: THREE.Vector3, sag: number, vibration = 0, lateralBow = 0) {
+    // Bezier/catenary sag + taut string vibration + moored-boat collision lift (zero per-frame allocations)
+    const span = a.distanceTo(b);
+    const effSag = Math.min(Math.max(0.01, sag), span * 0.24);
+
+    // Moored rowboat bounds: shoreBoat at (4.5, y, -2.8)
+    const bx = this._boatPos2D.x;
+    const bz = this._boatPos2D.y;
+    const boatTopY = this.shoreBoat.group.position.y + 0.86;
+
     this._vLineA.copy(a);
-    this._vLineB.lerpVectors(a, b, 0.34);
-    this._vLineB.y -= sag * 0.85;
-    this._vLineC.lerpVectors(a, b, 0.72);
-    this._vLineC.y -= sag * 0.95;
     this._vLineD.copy(b);
+    this._vLineB.lerpVectors(a, b, 0.32);
+    this._vLineB.y -= effSag * 0.88;
+    this._vLineB.x += lateralBow * 0.35;
+    this._vLineC.lerpVectors(a, b, 0.68);
+    this._vLineC.y -= effSag * 0.96;
+    this._vLineC.x += lateralBow * 0.45;
+
+    // Keep intermediate curve points above water and clear of the moored boat hull
+    const waterFloor = this.save.season === 3 ? 0.1 : 0.03;
+    for (const pt of [this._vLineB, this._vLineC]) {
+      if (pt.y < waterFloor && b.y >= waterFloor - 0.05) {
+        pt.y = waterFloor;
+      }
+      if (Math.abs(pt.x - bx) < 1.35 && Math.abs(pt.z - bz) < 2.05 && pt.y < boatTopY) {
+        pt.y = boatTopY;
+      }
+    }
 
     const pts = this._lineCurve.points;
     pts[0].copy(this._vLineA);
@@ -3420,11 +3676,55 @@ export class FishingEngine {
     pts[3].copy(this._vLineD);
 
     const pos = this.lineGeo.attributes.position as THREE.BufferAttribute;
-    for (let i = 0; i <= 24; i++) {
-      this._lineCurve.getPoint(i / 24, this._vTmp);
+    const segs = 32;
+    for (let i = 0; i <= segs; i++) {
+      const u = i / segs;
+      this._lineCurve.getPoint(u, this._vTmp);
+      if (i > 0 && i < segs) {
+        if (
+          Math.abs(this._vTmp.x - bx) < 1.28 &&
+          Math.abs(this._vTmp.z - bz) < 1.95 &&
+          this._vTmp.y < boatTopY
+        ) {
+          this._vTmp.y = boatTopY;
+        }
+        if (vibration > 0.001) {
+          const env = Math.sin(u * Math.PI);
+          const wave = Math.sin(this.t * 58 + u * 16) * vibration * env;
+          this._vTmp.x += wave;
+          this._vTmp.y += Math.cos(this.t * 46 + u * 12) * vibration * 0.55 * env;
+        }
+      }
       pos.setXYZ(i, this._vTmp.x, this._vTmp.y, this._vTmp.z);
     }
     pos.needsUpdate = true;
+  }
+
+  private clampTargetClearOfBoat(v: THREE.Vector3) {
+    if (this.save.season === 3) {
+      // Winter fishing: cast cleanly into the open ice hole (прорубь) centered at (0, -7.5)
+      const dx = v.x;
+      const dz = v.z + 7.5;
+      const r = Math.hypot(dx, dz);
+      const maxR = 2.05;
+      if (r > maxR) {
+        const s = maxR / r;
+        v.x = dx * s;
+        v.z = -7.5 + dz * s;
+      }
+      return;
+    }
+    const bx = this._boatPos2D.x;
+    const bz = this._boatPos2D.y;
+    const dx = v.x - bx;
+    const dz = v.z - bz;
+    if (Math.abs(dx) < 1.45 && Math.abs(dz) < 2.2) {
+      if (Math.abs(dx) / 1.45 > Math.abs(dz) / 2.2) {
+        v.x = bx + (dx >= 0 ? 1.5 : -1.5);
+      } else {
+        v.z = bz + (dz >= 0 ? 2.25 : -2.25);
+      }
+    }
   }
 
   private ripple(x: number, z: number, scale: number, life: number) {
@@ -3563,13 +3863,30 @@ export class FishingEngine {
   }
 
   private updateRadar() {
+    const loc = LOCATIONS[this.save.loc] ?? LOCATIONS[0];
+    this.depthMeters = Number((1.4 + this.castDist * 0.17 + loc.p * 0.85).toFixed(1));
     if (this.isLoot) {
-      this.radarText = '🧰 Эхолот: Странный предмет на дне!';
+      this.bigFishChance = 0;
+      this.radarText =
+        this.save.sonar >= 1
+          ? `🧰 Эхолот (${this.depthMeters} м): Странный предмет на дне!`
+          : '🧰 Эхолот: Странный предмет на дне!';
       this.radarColor = '#ffd84d';
       return;
     }
     const sp = SPECIES[this.fishIdx];
     const ratio = (this.fishWeight - sp.w[0]) / Math.max(0.01, sp.w[1] - sp.w[0]);
+    this.bigFishChance = Math.min(
+      92,
+      Math.round(
+        10 +
+          this.save.bait * 8 +
+          (this.chumBoost > 0 ? 18 : 0) +
+          (this.inHotspot ? 24 : 0) +
+          (BOAT_BONUS[this.save.boat] ?? 0) * 60 +
+          sp.rar * 6
+      )
+    );
     let quality = 'Мелочь';
     let col = '#9aa8b8';
     if (sp.rar >= 4 || ratio > 0.78) {
@@ -3586,9 +3903,9 @@ export class FishingEngine {
     if (this.save.sonar === 0) {
       this.radarText = `🌊 Силуэт: ${quality}${spotBadge}`;
     } else if (this.save.sonar === 1) {
-      this.radarText = `📡 Эхолот: ${quality} · ~${this.fishWeight.toFixed(1)} кг${spotBadge}`;
+      this.radarText = `📡 Эхолот: ${this.depthMeters} м · ${quality} (~${this.fishWeight.toFixed(1)} кг)${spotBadge}`;
     } else {
-      this.radarText = `📡 PRO-Сонар: ${sp.n} (${this.fishWeight.toFixed(1)} кг) · ${'★'.repeat(sp.rar)}`;
+      this.radarText = `📡 PRO-Сонар: ${this.depthMeters} м · ${sp.n} (${this.fishWeight.toFixed(1)} кг) · Трофей ${this.bigFishChance}%`;
     }
     this.radarColor = col;
   }
@@ -3602,11 +3919,24 @@ export class FishingEngine {
 
     this.castDist = computeCastDistance(this.castPower, this.save.rod);
     const drift = computeWindDrift(this.castDist, this.windDir, this.wind + loc.wb);
-    this._vTarget.set(
-      this.playerPos.x + fwdX * this.castDist + rgX * drift,
-      0,
-      this.playerPos.z + fwdZ * this.castDist + rgZ * drift
-    );
+    if (this.save.season === 3) {
+      // Winter ice fishing: cast directly into the open прорубь at (0, -7.5)
+      const angleOffset = Math.sin(this.yaw) * 0.6;
+      const holeRad = 0.25 + this.castPower * 1.65;
+      this._vTarget.set(
+        -Math.sin(angleOffset) * holeRad,
+        0,
+        -7.5 - Math.cos(angleOffset) * holeRad * 0.75
+      );
+      this.castDist = Math.hypot(this._vTarget.x - this.playerPos.x, this._vTarget.z - this.playerPos.z);
+    } else {
+      this._vTarget.set(
+        this.playerPos.x + fwdX * this.castDist + rgX * drift,
+        0,
+        this.playerPos.z + fwdZ * this.castDist + rgZ * drift
+      );
+      this.clampTargetClearOfBoat(this._vTarget);
+    }
 
     this.tipPos(this._vStart);
     this.castT = 0;
@@ -3629,6 +3959,8 @@ export class FishingEngine {
     this.fightStage = 'reel';
     this.fishStamina = 1;
     this.rodLean = 0;
+    this.fishSweepX = 0;
+    this.fishSweepVel = 0;
     this.fightJumpT = 0;
     this.nextJumpCooldown = 3.2 + Math.random() * 2.5;
     this.fishPullDir = Math.random() < 0.5 ? -1 : 1;
@@ -3755,7 +4087,8 @@ export class FishingEngine {
       return;
     }
     if (this.inShop) {
-      this.shopEnv.displayGroup.rotation.y += deltaX * 0.012;
+      this.shopYaw -= deltaX * 0.0042;
+      this.shopPitch = Math.max(-0.55, Math.min(0.45, this.shopPitch - deltaY * 0.0032));
       return;
     }
     if (this.inHouse) {
@@ -3775,6 +4108,46 @@ export class FishingEngine {
     this.moveX = Math.max(-1, Math.min(1, x));
     this.moveY = Math.max(-1, Math.min(1, y));
     this.moveSprint = sprint;
+  }
+
+  public setDiveInput(active: boolean) {
+    this.diveInput = active;
+  }
+
+  public toggleSwimEntry() {
+    soundEngine.unlock();
+    if (this.screen !== 'playing' || this.inShop || this.inHouse || this.phase !== 'idle') return;
+    if (this.save.season === 3) {
+      this.toast('❄️ Зимой озеро сковано льдом — купаться нельзя!', 1800);
+      return;
+    }
+    if (this.isSwimming) {
+      this.isSwimming = false;
+      this.isDiving = false;
+      this.diveInput = false;
+      this.diveDepth = 0;
+      const sx = Math.abs(this.playerPos.x) < 1.85 ? (this.playerPos.x < 0 ? -2.3 : 2.3) : this.playerPos.x;
+      const clamped = clampOutdoorPosition(sx, 8.2);
+      this.playerPos.set(clamped.x, outdoorGroundHeight(clamped.x, clamped.z), clamped.z);
+      this.isOnPier = false;
+      soundEngine.splash(0.6);
+      this.toast('🏖️ Вы вышли на берег', 1400);
+      this.emitHud();
+      return;
+    }
+    if (canEnterWaterFromShore(this.playerPos.x, this.playerPos.z, this.save.season)) {
+      this.isSwimming = true;
+      this.isOnPier = false;
+      this.oxygen = 100;
+      this.playerPos.z = Math.min(this.playerPos.z, 7.2);
+      this.spawnSplash(this.playerPos.x, this.playerPos.z, 10, 0.8);
+      this.ripple(this.playerPos.x, this.playerPos.z, 1.5, 1.1);
+      soundEngine.splash(0.85);
+      this.toast('🏊 Заплыв у берега! [Space / C] — нырять', 2000);
+      this.emitHud();
+    } else {
+      this.toast('Подойди к песчаной кромке берега сбоку от пирса, чтобы войти в воду!', 1900);
+    }
   }
 
   public toggleCameraView() {
@@ -3815,6 +4188,34 @@ export class FishingEngine {
     }
     if (prompt.id === 'tent') {
       return 'tent';
+    }
+    if (prompt.id === 'shop_exit') {
+      this.exitShop();
+      return 'shop_exit';
+    }
+    if (prompt.id === 'shop_rods') {
+      this.setShopTab('rod');
+      this.shopEnv.triggerNod(0.7);
+      return 'shop_rods';
+    }
+    if (prompt.id === 'shop_reels') {
+      this.setShopTab('reel');
+      this.shopEnv.triggerNod(0.7);
+      return 'shop_reels';
+    }
+    if (prompt.id === 'shop_food') {
+      this.setShopTab('food');
+      this.shopEnv.triggerNod(0.7);
+      return 'shop_food';
+    }
+    if (prompt.id === 'shop_gear') {
+      this.setShopTab('boat');
+      this.shopEnv.triggerNod(0.7);
+      return 'shop_gear';
+    }
+    if (prompt.id === 'shop_counter') {
+      this.shopEnv.triggerNod(1.0);
+      return 'shop_counter';
     }
     if (prompt.id === 'house_exit') {
       this.exitHouse();
@@ -3985,6 +4386,10 @@ export class FishingEngine {
   public castPress() {
     soundEngine.unlock();
     if (this.screen !== 'playing' || this.inShop || this.inHouse || this.inspectFish) return;
+    if (this.isSwimming) {
+      this.setDiveInput(true);
+      return;
+    }
     if (this.phase === 'idle') {
       if (!this.isOnPier) {
         this.toast('🚶 Подойди на деревянный пирс к воде для заброса!');
@@ -4010,19 +4415,33 @@ export class FishingEngine {
   }
 
   public castRelease() {
+    if (this.isSwimming) {
+      this.setDiveInput(false);
+      return;
+    }
     if (this.phase === 'charge') {
       this.launchCast();
     }
     this.reeling = false;
   }
 
-  public useChum() {
+  public selectChum(id: FoodId) {
+    if (!FOODS[id]?.isChum) return;
+    this.save.activeChum = id;
+    persistSaveState(this.save);
+    this.toast(`Выбрана прикормка: ${FOODS[id].n}`, 1500);
+    this.emitHud();
+  }
+
+  public useChum(chumId?: FoodId) {
     soundEngine.unlock();
-    if ((this.save.inv.chum || 0) <= 0) {
-      this.toast('Прикормка закончилась! Купи в лавке Артура');
+    const id = chumId && FOODS[chumId]?.isChum ? chumId : this.save.activeChum || 'chum';
+    if ((this.save.inv[id] || 0) <= 0) {
+      this.toast(`Закончилась прикормка (${FOODS[id]?.n ?? 'Прикормка'})! Купи в лавке Артура`);
       return;
     }
-    this.save.inv.chum--;
+    this.save.activeChum = id;
+    this.save.inv[id]--;
     this.chumBoost = 90;
     persistSaveState(this.save);
     const cx = this.playerPos.x - Math.sin(this.yaw) * 10;
@@ -4030,7 +4449,7 @@ export class FishingEngine {
     this.ripple(cx, cz, 2.5, 1.6);
     this.spawnSplash(cx, cz, 12, 0.85);
     soundEngine.splash(0.8);
-    this.toast('🌾 Прикормка заброшена! Клёв +45% на 90 сек', 2200);
+    this.toast(`${FOODS[id].n} в воде! Эффект на 90 сек`, 2200);
     this.emitHud();
   }
 
@@ -4038,12 +4457,20 @@ export class FishingEngine {
     soundEngine.unlock();
     if (this.inspectFish) this.closeFishInspect();
     if (this.inHouse) this.exitHouse();
+    if (this.isSwimming) {
+      this.isSwimming = false;
+      this.isDiving = false;
+      this.diveDepth = 0;
+    }
     if (this.phase !== 'idle' && this.phase !== 'wait') return;
     if (this.phase === 'wait') this.resetCast();
     this.inShop = true;
+    this.shopPos.set(0, 0, 4.7);
+    this.shopYaw = 0;
+    this.shopPitch = -0.04;
+    this.cam3rdSmooth.set(this.shopEnv.originX + 0.45, 2.08, 6.8);
     this.phase = 'shop';
     this.rodRig.pivot.visible = false;
-    this.playerRig.group.visible = false;
     this.skyObj.visible = false;
     this.skyDome.visible = false;
     this.rainbowArc.visible = false;
@@ -4059,18 +4486,9 @@ export class FishingEngine {
     this.scene.fog = null;
     this.scene.environment = this.roomEnvTex;
 
-    const aspect =
-      (this.container.clientWidth || window.innerWidth) /
-      Math.max(1, this.container.clientHeight || window.innerHeight);
     this.camFov = 58;
     this.cam.fov = 58;
     this.cam.updateProjectionMatrix();
-    this.cam.position.set(
-      this.shopEnv.originX - (aspect < 0.75 ? 0.12 : 0),
-      aspect < 0.75 ? 1.98 : 1.88,
-      aspect < 0.75 ? 4.85 : 3.65
-    );
-    this.cam.rotation.set(-0.04, 0, 0);
     this.hemi.color.setHex(0xffe9d0);
     this.hemi.intensity = this.isPtEnabled() ? 0.96 : 0.82;
     this.sun.intensity = 0;
@@ -4095,6 +4513,7 @@ export class FishingEngine {
 
   public exitShop() {
     this.inShop = false;
+    this.shopEnv.setHighlight(null);
     this.shopEnv.setActive(false);
     this.skyObj.visible = false;
     this.skyDome.visible = true;
@@ -4214,16 +4633,16 @@ export class FishingEngine {
 
   public useHousePc() {
     soundEngine.unlock();
-    if ((this.save.house.items.pc || 0) <= 0) {
-      this.toast('Сначала купите Компьютер (ПК) в интерьер!');
+    const res = tryUseHousePc(this.save, Date.now());
+    if (!res.used) {
+      this.toast(res.reason ?? 'Компьютер сейчас недоступен', 2200);
+      this.emitHud();
       return;
     }
-    this.save.house.pcForecastBoost = 120;
-    const bonus = 35 + this.save.house.items.pc * 25;
-    this.save.money += bonus;
+    this.save = res.next;
     soundEngine.cashChime();
     persistSaveState(this.save);
-    this.toast(`💻 Прогноз клёва +28% на 120 сек · Премия за отчёт +${bonus} ₽!`, 2600);
+    this.toast(`💻 Прогноз клёва +28% на 120 сек · Премия +${res.bonus} ₽! (КД 90с)`, 2600);
     this.emitHud();
   }
 
@@ -4340,8 +4759,58 @@ export class FishingEngine {
     const res = consumeFoodItem(this.save, id);
     if (!res.consumed) return;
     this.save = res.next;
+    if (res.buffSec > 0) {
+      this.staminaRegenBoostT = Math.max(this.staminaRegenBoostT, res.buffSec);
+    }
     persistSaveState(this.save);
-    this.toast(`Использовано: ${FOODS[id].n}`);
+    this.toast(
+      res.buffSec > 0
+        ? `Использовано: ${FOODS[id].n} · ⚡ реген сил ${res.buffSec}с`
+        : `Использовано: ${FOODS[id].n}`,
+      2000
+    );
+    this.emitHud();
+  }
+
+  public sellAllFish() {
+    soundEngine.unlock();
+    const res = sellAllFishBasket(this.save);
+    if (res.count <= 0) {
+      this.toast('Садок пуст — сначала налови рыбы на озере!');
+      return;
+    }
+    this.save = res.next;
+    this.shopEnv.triggerNod(1.2);
+    soundEngine.cashChime();
+    persistSaveState(this.save);
+    this.toast(`Артур купил весь улов (${res.count} шт.) за +${res.earned} ₽!`, 2500);
+    this.emitHud();
+  }
+
+  public sellFishItem(fishId: string) {
+    soundEngine.unlock();
+    const res = sellSingleFishFromBasket(this.save, fishId);
+    if (!res.sold) return;
+    this.save = res.next;
+    const spName = SPECIES[res.sold.speciesIdx]?.n ?? 'Рыба';
+    this.shopEnv.triggerNod(0.8);
+    soundEngine.cashChime();
+    persistSaveState(this.save);
+    this.toast(`Артур: «${spName} (${res.sold.weight.toFixed(2)} кг) за +${res.sold.sellPrice} ₽!»`, 2100);
+    this.emitHud();
+  }
+
+  public cookCampfireFish() {
+    soundEngine.unlock();
+    const res = cookFishAtCampfire(this.save);
+    if (!res.cooked) {
+      this.toast(res.reason || 'Нет рыбы в садке', 2200);
+      return;
+    }
+    this.save = res.next;
+    soundEngine.cashChime();
+    persistSaveState(this.save);
+    this.toast('🔥 Пожарили рыбу на костре! Добавлена в рюкзак 🎒', 2300);
     this.emitHud();
   }
 
@@ -4365,8 +4834,16 @@ export class FishingEngine {
     this.emitHud();
   }
 
+  private resetAuto60FpsState() {
+    this.autoDowngradeLevel = 0;
+    this.autoFpsTime = 0;
+    this.autoFpsFrames = 0;
+    this.autoFpsCooldown = 2.5;
+  }
+
   public setGraphicsPreset(mode: GraphicsPreset) {
     soundEngine.unlock();
+    this.resetAuto60FpsState();
     this.save.gfxMode = mode;
     this.save.rt = mode !== 'off';
     this.applyRtSettings();
@@ -4382,13 +4859,14 @@ export class FishingEngine {
     this.emitHud();
   }
 
-  /** Picks a preset (Низкая / Средняя / Высокая / Ультра) or restores the player's own «Своя» set. */
+  /** Picks a preset (Низкая / Средняя / Высокая / Ультра / Максимум) or restores the player's own «Своя» set. */
   public setGraphicsQuality(quality: GfxQuality) {
     soundEngine.unlock();
     if (this.gfxApplyTimer) {
       window.clearTimeout(this.gfxApplyTimer);
       this.gfxApplyTimer = 0;
     }
+    this.resetAuto60FpsState();
     this.save.gfxQuality = quality;
     this.save.gfx = gfxSettingsForQuality(quality, this.save.gfxCustom, this.save.gfx);
     if (quality === 'custom') this.save.gfxCustom = { ...this.save.gfx };
@@ -4405,6 +4883,7 @@ export class FishingEngine {
    * The preset switches to «Своя»; the values are saved to localStorage with the rest of the save.
    */
   public setGraphicsSettings(patch: Partial<GfxSettings>) {
+    this.resetAuto60FpsState();
     this.save.gfx = sanitizeGfxSettings({ ...this.save.gfx, ...patch }, this.save.gfx);
     this.save.gfxQuality = 'custom';
     this.save.gfxCustom = { ...this.save.gfx };
@@ -4420,8 +4899,32 @@ export class FishingEngine {
     }, 70);
   }
 
+  public toggleAuto60Fps() {
+    soundEngine.unlock();
+    this.save.auto60Fps = !this.save.auto60Fps;
+    this.resetAuto60FpsState();
+    this.applyRtSettings();
+    persistSaveState(this.save);
+    this.toast(
+      this.save.auto60Fps
+        ? '⚡ Авто-удержание 60 FPS ВКЛ'
+        : '⚡ Авто-удержание 60 FPS ВЫКЛ (возврат эффектов)',
+      1800
+    );
+    this.renderDirty();
+    this.emitHud();
+  }
+
+  public togglePerfMonitor() {
+    soundEngine.unlock();
+    this.save.showPerfMonitor = !this.save.showPerfMonitor;
+    persistSaveState(this.save);
+    this.emitHud();
+  }
+
   public toggleGodRays() {
     soundEngine.unlock();
+    this.resetAuto60FpsState();
     this.save.godRays = !this.save.godRays;
     this.applyRtSettings();
     persistSaveState(this.save);
@@ -4517,7 +5020,7 @@ export class FishingEngine {
     this.emitHud();
   }
 
-  public resolveCatch(action: 'sell' | 'release' | 'takeLoot') {
+  public resolveCatch(action: 'keep' | 'release' | 'takeLoot') {
     if (!this.pendingCatch) return;
     const houseBonuses = computeHouseBonuses(this.save.house);
     if (this.pendingCatch.kind === 'loot') {
@@ -4528,10 +5031,26 @@ export class FishingEngine {
         this.save.inv[loot.item] = (this.save.inv[loot.item] || 0) + 1;
       }
       soundEngine.cashChime();
-    } else if (action === 'sell') {
-      this.save.money += this.pendingCatch.sellPrice;
-      this.save.xp += Math.round(10 * houseBonuses.xpMultiplier);
+    } else if (action === 'keep') {
+      const maxCap = getFishBagCapacity(this.save.bag);
+      if (this.save.fishBag.length >= maxCap) {
+        this.toast(`🧺 Садок полон (${maxCap}/${maxCap})! Отпусти рыбу или улучши рюкзак в лавке Артура.`, 2400);
+        return;
+      }
+      this.save.fishBag = [
+        ...this.save.fishBag,
+        {
+          id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          speciesIdx: this.pendingCatch.speciesIdx,
+          weight: this.pendingCatch.weight,
+          locIdx: this.save.loc,
+          isRecord: this.pendingCatch.newRecord,
+          sellPrice: this.pendingCatch.sellPrice,
+        },
+      ];
+      this.save.xp += Math.round(12 * houseBonuses.xpMultiplier);
       soundEngine.cashChime();
+      this.toast(`🧺 В садке (${this.save.fishBag.length}/${maxCap}) — отнеси улов в лавку Артура!`, 2300);
     } else {
       this.save.xp += Math.round(this.pendingCatch.releaseXp * houseBonuses.xpMultiplier);
     }
@@ -4552,6 +5071,25 @@ export class FishingEngine {
 
   public triggerTestCall() {
     this.triggerCall();
+  }
+
+  private triggerExhaustionCollapse() {
+    const needName = this.save.hunger <= 0 ? 'голода' : 'жажды';
+    this.isSwimming = false;
+    this.isDiving = false;
+    this.diveInput = false;
+    this.diveDepth = 0;
+    this.oxygen = 100;
+    this.pendingCatch = null;
+    if (this.phase === 'wait' || this.phase === 'nibble' || this.phase === 'bite' || this.phase === 'fight' || this.phase === 'fly' || this.phase === 'charge') {
+      this.resetCast();
+    }
+    this.save.hunger = Math.max(28, this.save.hunger);
+    this.save.thirst = Math.max(28, this.save.thirst);
+    this.save.energy = Math.max(12, this.save.energy - 28);
+    persistSaveState(this.save);
+    this.enterHouse();
+    this.toast(`😵 Потерял силы от ${needName}! Тебя доставили в дом рыбака (-28% бодрости)`, 3600);
   }
 
   // =========================================================================
@@ -4584,6 +5122,20 @@ export class FishingEngine {
       windStrength: this.wind,
       inShop: this.inShop,
       inHouse: this.inHouse,
+      isSwimming: this.isSwimming,
+      isDiving: this.isDiving,
+      canSwimToggle:
+        this.isSwimming ||
+        (this.phase === 'idle' && canEnterWaterFromShore(this.playerPos.x, this.playerPos.z, this.save.season)),
+      oxygen: Math.round(this.oxygen),
+      tiredDebuff: this.tiredDebuff,
+      staminaRegenBoost: Math.ceil(this.staminaRegenBoostT),
+      fishBagCount: this.save.fishBag.length,
+      fishBagMax: getFishBagCapacity(this.save.bag),
+      fishBagTotalValue: getFishBagTotalValue(this.save.fishBag),
+      activeChum: this.save.activeChum || 'chum',
+      depthMeters: this.depthMeters,
+      bigFishChance: this.bigFishChance,
       shopTab: this.shopTab,
       chumBoost: this.chumBoost,
       inHotspot: this.inHotspot,
@@ -4591,12 +5143,22 @@ export class FishingEngine {
       mosquitoPos: this.mosqPos,
       radarText: this.radarText,
       radarColor: this.radarColor,
-      hint: PHASE_HINT[this.phase],
-      mainLabel: PHASE_LABEL[this.phase],
+      hint: this.isSwimming
+        ? this.isDiving
+          ? '🫧 Под водой · Отпусти [Пробел / C] чтобы всплыть!'
+          : '🏊 В воде · [Пробел / C] Нырять · [F] Вернуться на берег'
+        : PHASE_HINT[this.phase],
+      mainLabel: this.isSwimming ? (this.isDiving ? 'ВСПЛЫТЬ' : 'НЫРЯТЬ') : PHASE_LABEL[this.phase],
       pendingCatch: this.pendingCatch,
       notifications: this.notifications,
       incomingCall: this.incomingCall,
       toast: this.toastMsg,
+      perfStats: {
+        fps: this.dispFps,
+        frameMs: this.dispFrameMs,
+        drawCalls: this.dispDrawCalls,
+        autoDowngradeLevel: this.autoDowngradeLevel,
+      },
     });
   }
 
@@ -4704,12 +5266,63 @@ export class FishingEngine {
   private tick() {
     if (this.disposed) return;
     const now = performance.now();
-    const dt = Math.min(0.05, Math.max(0.001, (now - this.lastPerf) / 1000));
+    const rawDtSec = Math.max(0.001, (now - this.lastPerf) / 1000);
+    const dt = Math.min(0.05, rawDtSec);
     this.lastPerf = now;
 
     this.stepSimulation(dt);
+
+    const measureGpu = this.save.showPerfMonitor;
+    const prevAutoReset = this.renderer.info.autoReset;
+    if (measureGpu) {
+      this.renderer.info.autoReset = false;
+      this.renderer.info.reset();
+    }
+
     this.renderWaterReflection(false); // planar mirror pass, rendered every 2nd frame only
     this.renderScene();
+
+    if (measureGpu) {
+      this.dispDrawCalls = this.renderer.info.render.calls;
+      this.renderer.info.autoReset = prevAutoReset;
+    }
+
+    this.dispFpsTime += rawDtSec;
+    this.dispFpsFrames++;
+    if (this.dispFpsTime >= 0.4) {
+      this.dispFps = Math.max(1, Math.round(this.dispFpsFrames / this.dispFpsTime));
+      this.dispFrameMs = Math.round(((this.dispFpsTime * 1000) / this.dispFpsFrames) * 10) / 10;
+      this.dispFpsTime = 0;
+      this.dispFpsFrames = 0;
+    }
+
+    if (
+      this.save.auto60Fps &&
+      !this.isSoftwareGl &&
+      this.save.fpsLimit !== 30 &&
+      this.screen === 'playing' &&
+      !this.inShop &&
+      !this.inHouse &&
+      !this.inspectFish
+    ) {
+      if (this.autoFpsCooldown > 0) {
+        this.autoFpsCooldown -= rawDtSec;
+      } else {
+        this.autoFpsTime += rawDtSec;
+        this.autoFpsFrames++;
+        if (this.autoFpsTime >= 2.0) {
+          const avgFps = this.autoFpsFrames / this.autoFpsTime;
+          this.autoFpsTime = 0;
+          this.autoFpsFrames = 0;
+          if (avgFps < 50 && this.autoDowngradeLevel < 3) {
+            this.stepAutoDowngrade();
+          }
+        }
+      }
+    } else {
+      this.autoFpsTime = 0;
+      this.autoFpsFrames = 0;
+    }
 
     this.hudEmitClock += dt;
     if (this.hudEmitClock >= 0.1) {
@@ -4718,6 +5331,43 @@ export class FishingEngine {
     }
 
     this.scheduleNextFrame();
+  }
+
+  private stepAutoDowngrade() {
+    const g = this.save.gfx;
+    const rtOn = this.isRtEnabled();
+    const profile = getQualityProfile(this.save.gfxQuality ?? 'medium', this.isPtEnabled());
+    let nextLevel = this.autoDowngradeLevel;
+    let label = '';
+
+    if (nextLevel < 1) {
+      nextLevel = 1;
+      if (rtOn && g.ao !== 'off' && g.aoIntensity > 0.01) {
+        label = 'N8AO';
+      }
+    }
+    if (!label && nextLevel < 2) {
+      nextLevel = 2;
+      if (rtOn && this.save.godRays && profile.godRaysAllowed) {
+        label = 'God Rays';
+      }
+    }
+    if (!label && nextLevel < 3) {
+      nextLevel = 3;
+      if (g.aa === 'smaa') {
+        label = 'SMAA';
+      }
+    }
+
+    if (nextLevel !== this.autoDowngradeLevel) {
+      this.autoDowngradeLevel = nextLevel;
+      this.autoFpsCooldown = 2.0;
+      this.applyRtSettings();
+      if (label) {
+        this.toast(`⚡ Авто-60 FPS: отключён ${label} для плавности`, 1800);
+      }
+      this.emitHud();
+    }
   }
 
   private stepSimulation(dt: number) {
@@ -4769,15 +5419,87 @@ export class FishingEngine {
     }
 
     if (this.inShop) {
-      this.nearInteractable = null;
-      this.playerSpeed = 0;
       this.shopEnv.update(dt, this.t, this.save.season);
+      const speed = this.moveSprint ? 4.3 : 2.55;
+      const hasInput = Math.abs(this.moveX) > 0.02 || Math.abs(this.moveY) > 0.02;
+      if (hasInput) {
+        const fwdX = -Math.sin(this.shopYaw);
+        const fwdZ = -Math.cos(this.shopYaw);
+        const rightX = Math.cos(this.shopYaw);
+        const rightZ = -Math.sin(this.shopYaw);
+        const vx = fwdX * this.moveY + rightX * this.moveX;
+        const vz = fwdZ * this.moveY + rightZ * this.moveX;
+        const len = Math.max(1, Math.hypot(vx, vz));
+        const clamped = clampShopPosition(
+          this.shopPos.x + (vx / len) * speed * dt,
+          this.shopPos.z + (vz / len) * speed * dt
+        );
+        this.shopPos.set(clamped.x, 0, clamped.z);
+        this.playerSpeed = speed;
+        this.walkPhase += dt * (this.moveSprint ? 13.8 : 8.0);
+      } else {
+        this.playerSpeed = 0;
+      }
+
+      this.nearInteractable = findShopInteractable(
+        this.shopPos.x,
+        this.shopPos.z,
+        this.save.fishBag.length,
+        getFishBagTotalValue(this.save.fishBag)
+      );
+      this.shopEnv.setHighlight(this.nearInteractable?.id ?? null);
+
+      const isThird = this.save.cameraView === 'third';
+      this.rodRig.pivot.visible = false;
+      this.playerRig.group.visible = isThird;
+      if (isThird) {
+        this.playerRig.group.position.set(this.shopEnv.originX + this.shopPos.x, 0, this.shopPos.z);
+        this.playerRig.group.rotation.y = this.shopYaw;
+        animatePlayerRig(
+          this.playerRig,
+          this.t,
+          this.walkPhase,
+          this.playerSpeed > 0 ? (this.moveSprint ? 1.32 : 1) : 0,
+          this.shopPitch,
+          false,
+          0,
+          0
+        );
+        const shoulderX = Math.cos(this.shopYaw) * 0.48;
+        const shoulderZ = -Math.sin(this.shopYaw) * 0.48;
+        const targetX = THREE.MathUtils.clamp(
+          this.shopEnv.originX + this.shopPos.x + Math.sin(this.shopYaw) * 2.45 + shoulderX,
+          this.shopEnv.originX - 7.1,
+          this.shopEnv.originX + 7.1
+        );
+        const targetY = 2.08 - Math.sin(this.shopPitch) * 0.85;
+        const targetZ = THREE.MathUtils.clamp(
+          this.shopPos.z + Math.cos(this.shopYaw) * 2.45 + shoulderZ,
+          -6.2,
+          6.2
+        );
+        const dampK = 1 - Math.exp(-10 * dt);
+        this.cam3rdSmooth.x += (targetX - this.cam3rdSmooth.x) * dampK;
+        this.cam3rdSmooth.y += (targetY - this.cam3rdSmooth.y) * dampK;
+        this.cam3rdSmooth.z += (targetZ - this.cam3rdSmooth.z) * dampK;
+        this.cam.position.copy(this.cam3rdSmooth);
+        this.cam.lookAt(
+          this.shopEnv.originX + this.shopPos.x - Math.sin(this.shopYaw) * 1.45 + shoulderX * 0.3,
+          1.38 + Math.sin(this.shopPitch) * 0.72,
+          this.shopPos.z - Math.cos(this.shopYaw) * 1.45 + shoulderZ * 0.3
+        );
+      } else {
+        const shopBobY = this.playerSpeed > 0 ? Math.abs(Math.sin(this.walkPhase)) * (this.moveSprint ? 0.045 : 0.02) : 0;
+        const shopBobRoll = this.playerSpeed > 0 ? Math.sin(this.walkPhase) * (this.moveSprint ? 0.015 : 0.006) : 0;
+        this.cam.position.set(this.shopEnv.originX + this.shopPos.x, 1.68 + shopBobY, this.shopPos.z);
+        this.cam.rotation.set(this.shopPitch, this.shopYaw, shopBobRoll);
+      }
       return;
     }
 
     if (this.inHouse) {
       this.houseEnv.update(dt, this.t, this.save.season);
-      const speed = this.moveSprint ? 3.8 : 2.5;
+      const speed = this.moveSprint ? 4.4 : 2.5;
       const hasInput = Math.abs(this.moveX) > 0.02 || Math.abs(this.moveY) > 0.02;
       if (hasInput) {
         const fwdX = -Math.sin(this.houseYaw);
@@ -4793,7 +5515,7 @@ export class FishingEngine {
         );
         this.housePos.set(clamped.x, 0, clamped.z);
         this.playerSpeed = speed;
-        this.walkPhase += dt * (this.moveSprint ? 11 : 8);
+        this.walkPhase += dt * (this.moveSprint ? 13.8 : 8.0);
       } else {
         this.playerSpeed = 0;
       }
@@ -4815,7 +5537,7 @@ export class FishingEngine {
           this.playerRig,
           this.t,
           this.walkPhase,
-          this.playerSpeed > 0 ? 1 : 0,
+          this.playerSpeed > 0 ? (this.moveSprint ? 1.32 : 1) : 0,
           this.housePitch,
           false,
           0,
@@ -4845,8 +5567,10 @@ export class FishingEngine {
           this.housePos.z - Math.cos(this.houseYaw) * 1.45 + shoulderZ * 0.3
         );
       } else {
-        this.cam.position.set(this.houseEnv.originX + this.housePos.x, 1.68, this.housePos.z);
-        this.cam.rotation.set(this.housePitch, this.houseYaw, 0);
+        const houseBobY = this.playerSpeed > 0 ? Math.abs(Math.sin(this.walkPhase)) * (this.moveSprint ? 0.048 : 0.022) : 0;
+        const houseBobRoll = this.playerSpeed > 0 ? Math.sin(this.walkPhase) * (this.moveSprint ? 0.016 : 0.007) : 0;
+        this.cam.position.set(this.houseEnv.originX + this.housePos.x, 1.68 + houseBobY, this.housePos.z);
+        this.cam.rotation.set(this.housePitch, this.houseYaw, houseBobRoll);
       }
       return;
     }
@@ -4902,6 +5626,11 @@ export class FishingEngine {
       _hCol.lerp(this._c2.setScalar(stormDark * 0.92), 0.68);
     }
 
+    if (this.staminaRegenBoostT > 0) {
+      this.staminaRegenBoostT = Math.max(0, this.staminaRegenBoostT - dt);
+    }
+    this.tiredDebuff = this.save.hunger < 25 || this.save.thirst < 25;
+
     this._cSky.copy(_hCol);
     const fogDensity =
       0.0044 +
@@ -4909,9 +5638,18 @@ export class FishingEngine {
       sunsetW * 0.0036 +
       (this.save.season === 3 ? 0.0016 : 0) +
       (storm ? 0.0058 : 0);
-    if (this.scene.fog instanceof THREE.FogExp2) {
-      this.scene.fog.color.copy(this._cSkyHorizon);
-      this.scene.fog.density = fogDensity;
+    if (this.isDiving) {
+      this.scene.background = this._cUnderwater;
+      if (this.scene.fog instanceof THREE.FogExp2) {
+        this.scene.fog.color.copy(this._cUnderwater);
+        this.scene.fog.density = 0.095;
+      }
+    } else {
+      this.scene.background = this._cSky;
+      if (this.scene.fog instanceof THREE.FogExp2) {
+        this.scene.fog.color.copy(this._cSkyHorizon);
+        this.scene.fog.density = fogDensity;
+      }
     }
 
     // Winter extras: aurora at night + ambient snowfall
@@ -5060,7 +5798,13 @@ export class FishingEngine {
     // Volumetric sun-tracking god rays (screen-space GodRaysEffect + sky cones)
     this.godRaySunMesh.position.copy(this._sunDir).multiplyScalar(320);
     (this.godRaySunMesh.material as THREE.MeshBasicMaterial).color.copy(this._cSun).multiplyScalar(1.38);
-    const godRaysWant = this.save.godRays && rtOn && profile.godRaysAllowed && day > 0.16 && storm === 0;
+    const godRaysWant =
+      this.save.godRays &&
+      rtOn &&
+      profile.godRaysAllowed &&
+      this.autoDowngradeLevel < 2 &&
+      day > 0.16 &&
+      storm === 0;
     this.godRaySunMesh.visible = godRaysWant;
     if (this.godRaysPass) {
       const wantPass = this.isComposerActive() && godRaysWant;
@@ -5166,9 +5910,12 @@ export class FishingEngine {
       (m.s.material as THREE.SpriteMaterial).opacity = Math.min(0.2, mistStrength * 0.2) * (storm ? 0.4 : 1);
     }
 
-    // Real Wave Buoyancy Physics + swaying bow lantern on moored boat
+    // Real Wave Buoyancy Physics + swaying bow lantern on moored boat (frozen flat in winter)
     const boatGrp = this.shoreBoat.group;
-    const boatSurf = waveSurfaceAt(boatGrp.position.x, boatGrp.position.z, this.t, this.wind);
+    const isWinterNow = this.save.season === 3;
+    const boatSurf = isWinterNow
+      ? { height: 0, slopeX: 0, slopeZ: 0, pitch: 0, roll: 0 }
+      : waveSurfaceAt(boatGrp.position.x, boatGrp.position.z, this.t, this.wind);
     const dampRot = 1 - Math.exp(-6 * dt);
     boatGrp.position.y += (boatSurf.height + 0.04 - boatGrp.position.y) * dampRot;
     this.boatPitch += (boatSurf.pitch * 0.85 - this.boatPitch) * dampRot;
@@ -5189,7 +5936,9 @@ export class FishingEngine {
 
     for (const n of this.npcs) {
       if (n.withBoat) {
-        const surf = waveSurfaceAt(n.g.position.x, n.g.position.z, this.t, this.wind);
+        const surf = isWinterNow
+          ? { height: 0, pitch: 0, roll: 0 }
+          : waveSurfaceAt(n.g.position.x, n.g.position.z, this.t, this.wind);
         n.g.position.y = surf.height + n.baseY;
         n.g.rotation.x = surf.pitch * 0.78;
         n.g.rotation.z = surf.roll * 0.88;
@@ -5198,18 +5947,20 @@ export class FishingEngine {
       n.arm.rotation.x = Math.sin(this.t * 0.9 + n.phase) * 0.14;
     }
 
-    this.farBoat.position.x += 2.2 * dt;
-    if (this.farBoat.position.x > 95) this.farBoat.position.x = -95;
-    const fbSurf = waveSurfaceAt(this.farBoat.position.x, this.farBoat.position.z, this.t, this.wind);
-    this.farBoat.position.y = fbSurf.height + 0.05;
-    this.farBoat.rotation.x = fbSurf.pitch * 0.6;
-    this.farBoat.rotation.z = fbSurf.roll * 0.75;
-    this.farBoatLight.visible = night > 0.3;
-    this.farBoatWakeT -= dt;
-    if (this.farBoatWakeT <= 0 && this.save.season !== 3) {
-      this.farBoatWakeT = 0.65;
-      this.ripple(this.farBoat.position.x - 1.7, this.farBoat.position.z, 1.35, 1.4);
+    if (!isWinterNow) {
+      this.farBoat.position.x += 2.2 * dt;
+      if (this.farBoat.position.x > 95) this.farBoat.position.x = -95;
+      const fbSurf = waveSurfaceAt(this.farBoat.position.x, this.farBoat.position.z, this.t, this.wind);
+      this.farBoat.position.y = fbSurf.height + 0.05;
+      this.farBoat.rotation.x = fbSurf.pitch * 0.6;
+      this.farBoat.rotation.z = fbSurf.roll * 0.75;
+      this.farBoatWakeT -= dt;
+      if (this.farBoatWakeT <= 0) {
+        this.farBoatWakeT = 0.65;
+        this.ripple(this.farBoat.position.x - 1.7, this.farBoat.position.z, 1.35, 1.4);
+      }
     }
+    this.farBoatLight.visible = !isWinterNow && night > 0.3;
 
     this.hotspotTimer -= dt;
     if (this.hotspotTimer <= 0) this.moveHotspot();
@@ -5273,6 +6024,8 @@ export class FishingEngine {
         1,
         this.save.season === 3 ? 0 : 0.92
       ),
+      bobberPos: this._bobberPosU,
+      lineEntry: this._lineEntryU,
       cloudCoverage: storm ? 0.55 : 0.24,
       fogColor: this._cSkyHorizon,
       fogDensity,
@@ -5470,11 +6223,12 @@ export class FishingEngine {
 
     for (const fl of this.flocks) {
       fl.g.position.x += fl.spd * dt;
-      if (fl.g.position.x > 55) fl.g.position.x = -55;
+      if (fl.g.position.x > 58) fl.g.position.x = -58;
+      const glideWave = Math.sin(this.t * 0.48 + fl.glideOffset);
+      const gliding = glideWave > 0.62;
       for (const b of fl.birds) {
-        const flap = Math.sin(this.t * 7.5 + b.ph) * 0.55;
-        b.lw.rotation.z = flap;
-        b.rw.rotation.z = -flap;
+        animateFlyingBirdRig(b.rig, this.t, b.ph, gliding, 7.6);
+        b.rig.group.position.y = b.baseY + Math.sin(this.t * 1.4 + b.ph) * 0.12;
       }
     }
 
@@ -5505,9 +6259,8 @@ export class FishingEngine {
     if (this.gullT > 0) {
       this.gullT -= dt;
       this.gull.visible = true;
-      this.gull.rotation.y = Math.sin(this.t * 2) * 0.4;
-      this.gWingL.rotation.z = Math.sin(this.t * 6) * 0.12;
-      this.gWingR.rotation.z = -Math.sin(this.t * 6) * 0.12;
+      this.gull.rotation.y = Math.PI * 0.45 + Math.sin(this.t * 2) * 0.35;
+      animateFlyingBirdRig(this.gullRig, this.t, 0, false, 6.2);
       if (this.gullT <= 0) this.gull.visible = false;
     }
 
@@ -5539,12 +6292,23 @@ export class FishingEngine {
     if (this.locBayGrp.visible) {
       this.bayBeacon.rotation.y += dt * 0.65;
     }
+    if (this.horizonVillage) {
+      this.horizonVillage.lighthouseBeacon.rotation.y += dt * 0.52;
+      this.horizonVillage.windowMat.emissiveIntensity = night > 0.15 ? 0.35 + night * 1.45 : 0.08;
+      this.horizonVillage.beamMat.opacity = night > 0.2 ? 0.22 : 0.04;
+    }
     if (this.locFjordGrp.visible) {
       for (const b of this.fjordIcebergs) {
-        const surf = waveSurfaceAt(b.m.position.x, b.m.position.z, this.t, this.wind);
-        b.m.position.y = b.baseY + surf.height * 0.55 + Math.sin(this.t * 0.9 + b.ph) * 0.06;
-        b.m.rotation.x = surf.pitch * 0.35;
-        b.m.rotation.z = surf.roll * 0.35;
+        if (this.save.season === 3) {
+          b.m.position.y = b.baseY;
+          b.m.rotation.x = 0;
+          b.m.rotation.z = 0;
+        } else {
+          const surf = waveSurfaceAt(b.m.position.x, b.m.position.z, this.t, this.wind);
+          b.m.position.y = b.baseY + surf.height * 0.55 + Math.sin(this.t * 0.9 + b.ph) * 0.06;
+          b.m.rotation.x = surf.pitch * 0.35;
+          b.m.rotation.z = surf.roll * 0.35;
+        }
       }
       this.fjordAuroraMat.opacity = night > 0.15 ? (0.14 + night * 0.24) * (0.8 + Math.sin(this.t * 1.1) * 0.2) : 0.04;
     }
@@ -5565,60 +6329,147 @@ export class FishingEngine {
       return;
     }
 
-    // Outdoor free-roaming on pier & shoreline boardwalk (enabled in idle phase)
+    // Outdoor free-roaming on pier, shoreline boardwalk & shore swimming/diving (enabled in idle phase)
+    const speedTiredMul = this.tiredDebuff ? 0.72 : 1;
     if (this.phase === 'idle') {
-      const hasInput = Math.abs(this.moveX) > 0.02 || Math.abs(this.moveY) > 0.02;
-      if (hasInput) {
-        const speed = this.moveSprint ? 4.4 : 2.95;
-        const fwdX = -Math.sin(this.yaw);
-        const fwdZ = -Math.cos(this.yaw);
-        const rightX = Math.cos(this.yaw);
-        const rightZ = -Math.sin(this.yaw);
-        const vx = fwdX * this.moveY + rightX * this.moveX;
-        const vz = fwdZ * this.moveY + rightZ * this.moveX;
-        const len = Math.max(1, Math.hypot(vx, vz));
-        const clamped = clampOutdoorPosition(
-          this.playerPos.x + (vx / len) * speed * dt,
-          this.playerPos.z + (vz / len) * speed * dt
-        );
-        const gy = outdoorGroundHeight(clamped.x, clamped.z);
-        this.playerPos.set(clamped.x, gy, clamped.z);
-        this.isOnPier = clamped.onPier;
-        this.playerSpeed = speed;
-        this.walkPhase += dt * (this.moveSprint ? 11.5 : 8.2);
-      } else {
-        this.playerSpeed = 0;
+      if (this.isSwimming && this.save.season === 3) {
+        this.isSwimming = false;
+        this.isDiving = false;
+        this.diveInput = false;
+        this.diveDepth = 0;
       }
-      this.nearInteractable = findNearestInteractable(
-        false,
-        this.playerPos.x,
-        this.playerPos.z,
-        this.save.house.items
-      );
+
+      const hasInput = Math.abs(this.moveX) > 0.02 || Math.abs(this.moveY) > 0.02;
+      if (this.isSwimming) {
+        const swimSpeed = (this.moveSprint ? 3.9 : 2.35) * speedTiredMul;
+        if (hasInput) {
+          const fwdX = -Math.sin(this.yaw);
+          const fwdZ = -Math.cos(this.yaw);
+          const rightX = Math.cos(this.yaw);
+          const rightZ = -Math.sin(this.yaw);
+          const vx = fwdX * this.moveY + rightX * this.moveX;
+          const vz = fwdZ * this.moveY + rightZ * this.moveX;
+          const len = Math.max(1, Math.hypot(vx, vz));
+          const clamped = clampSwimPosition(
+            this.playerPos.x + (vx / len) * swimSpeed * dt,
+            this.playerPos.z + (vz / len) * swimSpeed * dt
+          );
+          this.playerPos.x = clamped.x;
+          this.playerPos.z = clamped.z;
+          this.playerSpeed = swimSpeed;
+          this.walkPhase += dt * (this.moveSprint ? 10 : 6.5);
+          if (clamped.exitedWater && !this.diveInput) {
+            this.isSwimming = false;
+            this.isDiving = false;
+            this.diveDepth = 0;
+            const dry = clampOutdoorPosition(clamped.x, 8.2);
+            this.playerPos.set(dry.x, outdoorGroundHeight(dry.x, dry.z), dry.z);
+            this.toast('🏖️ Вы вышли на берег', 1300);
+          }
+        } else {
+          this.playerSpeed = 0;
+        }
+
+        const wantDive = this.diveInput && this.oxygen > 2;
+        if (this.diveInput && this.oxygen <= 2) {
+          this.diveInput = false;
+          this.toast('🫧 Кислород на исходе — всплываем!', 1600);
+        }
+        const targetDive = wantDive ? 2.05 : 0;
+        this.diveDepth = THREE.MathUtils.damp(this.diveDepth, targetDive, 5.2, dt);
+        this.isDiving = this.diveDepth > 0.38;
+        if (this.isDiving) {
+          this.oxygen = Math.max(0, this.oxygen - dt * 6.8);
+        } else {
+          this.oxygen = Math.min(100, this.oxygen + dt * 20);
+        }
+        const wSurf = waveHeightAt(this.playerPos.x, this.playerPos.z, this.t, this.wind);
+        this.playerPos.y = wSurf - 0.88 - this.diveDepth;
+        this.isOnPier = false;
+
+        this.swimSplashCd -= dt;
+        if (this.swimSplashCd <= 0 && (this.playerSpeed > 0.1 || this.isDiving)) {
+          this.swimSplashCd = this.moveSprint ? 0.34 : 0.62;
+          if (!this.isDiving) {
+            this.ripple(this.playerPos.x, this.playerPos.z, 1.05, 0.9);
+            this.spawnSplash(this.playerPos.x, this.playerPos.z, 4, 0.45);
+          }
+        }
+        this.nearInteractable = null;
+      } else {
+        if (hasInput) {
+          const speed = (this.moveSprint ? 5.15 : 2.95) * speedTiredMul;
+          const fwdX = -Math.sin(this.yaw);
+          const fwdZ = -Math.cos(this.yaw);
+          const rightX = Math.cos(this.yaw);
+          const rightZ = -Math.sin(this.yaw);
+          const vx = fwdX * this.moveY + rightX * this.moveX;
+          const vz = fwdZ * this.moveY + rightZ * this.moveX;
+          const len = Math.max(1, Math.hypot(vx, vz));
+          let nextX = this.playerPos.x + (vx / len) * speed * dt;
+          let nextZ = this.playerPos.z + (vz / len) * speed * dt;
+          if (this.playerPos.z >= 7.85 && Math.abs(nextX) > 1.75 && nextZ < 7.85) {
+            if (this.save.season !== 3) {
+              this.isSwimming = true;
+              this.oxygen = 100;
+              this.playerPos.set(nextX, -0.88, Math.min(7.55, nextZ));
+              this.isOnPier = false;
+              this.spawnSplash(nextX, 7.45, 9, 0.7);
+              this.ripple(nextX, 7.45, 1.4, 1.0);
+              soundEngine.splash(0.75);
+              this.toast('🏊 Вход в воду · [Space / C] Нырять', 1800);
+            } else {
+              nextZ = 7.85;
+            }
+          } else if (this.playerPos.z >= 7.85 && Math.abs(nextX) > 1.24 && nextZ < 7.85) {
+            nextZ = 7.85;
+          }
+          if (!this.isSwimming) {
+            const clamped = clampOutdoorPosition(nextX, nextZ);
+            const gy = outdoorGroundHeight(clamped.x, clamped.z);
+            this.playerPos.set(clamped.x, gy, clamped.z);
+            this.isOnPier = clamped.onPier;
+            this.playerSpeed = speed;
+            this.walkPhase += dt * (this.moveSprint ? 14.5 : 8.2) * speedTiredMul;
+          }
+        } else {
+          this.playerSpeed = 0;
+        }
+        this.nearInteractable = findNearestInteractable(
+          false,
+          this.playerPos.x,
+          this.playerPos.z,
+          this.save.house.items
+        );
+      }
     } else {
       this.playerSpeed = 0;
       this.nearInteractable = null;
     }
 
+    this.bubblePoints.visible = this.isDiving && !this.inShop && !this.inHouse;
+    if (this.bubblePoints.visible) {
+      const bn = this.bubblePos.length / 3;
+      for (let i = 0; i < bn; i++) {
+        this.bubblePos[i * 3 + 1] += dt * (0.65 + (i % 4) * 0.18);
+        if (this.bubblePos[i * 3 + 1] > -0.15) {
+          this.bubblePos[i * 3] = this.playerPos.x + (Math.random() - 0.5) * 7;
+          this.bubblePos[i * 3 + 1] = -3.1;
+          this.bubblePos[i * 3 + 2] = this.playerPos.z + (Math.random() - 0.5) * 7;
+        }
+      }
+      this.bubblePoints.geometry.attributes.position.needsUpdate = true;
+    }
+
     const isThird = this.save.cameraView === 'third';
-    this.rodRig.pivot.visible = !isThird;
+    this.rodRig.pivot.visible = !isThird && !this.isSwimming;
     this.playerRig.group.visible = isThird;
 
     if (isThird) {
       this.playerRig.group.position.copy(this.playerPos);
       this.playerRig.group.rotation.y = this.yaw;
-      animatePlayerRig(
-        this.playerRig,
-        this.t,
-        this.walkPhase,
-        this.playerSpeed > 0 ? 1 : 0,
-        this.playerPitch,
-        this.isOnPier || this.phase !== 'idle',
-        this.phase === 'charge' ? this.castPower : 0,
-        this.rodLean
-      );
       const targetX = this.playerPos.x + Math.sin(this.yaw) * 3.1;
-      const targetY = this.playerPos.y + 2.02 - Math.sin(this.playerPitch) * 1.25;
+      const targetY = this.playerPos.y + (this.isSwimming ? 1.55 : 2.02) - Math.sin(this.playerPitch) * 1.25;
       const targetZ = this.playerPos.z + Math.cos(this.yaw) * 3.1;
       const dampK = 1 - Math.exp(-9.5 * dt);
       this.cam3rdSmooth.x += (targetX - this.cam3rdSmooth.x) * dampK;
@@ -5627,11 +6478,11 @@ export class FishingEngine {
       this.cam.position.copy(this.cam3rdSmooth);
       this.cam.lookAt(
         this.playerPos.x - Math.sin(this.yaw) * 1.5,
-        this.playerPos.y + 1.38 + Math.sin(this.playerPitch) * 1.0,
+        this.playerPos.y + (this.isSwimming ? 0.65 : 1.38) + Math.sin(this.playerPitch) * 1.0,
         this.playerPos.z - Math.cos(this.yaw) * 1.5
       );
     } else {
-      const targetEyeY = this.playerPos.y + 1.52;
+      const targetEyeY = this.playerPos.y + (this.isSwimming ? 1.2 : 1.52);
       const dampK = 1 - Math.exp(-12 * dt);
       this.cam.position.x += (this.playerPos.x - this.cam.position.x) * dampK;
       this.cam.position.y += (targetEyeY - this.cam.position.y) * dampK;
@@ -5639,17 +6490,30 @@ export class FishingEngine {
       this.cam.rotation.set(this.playerPitch, this.yaw, 0);
     }
 
-    // Living Cinematic Camera: subtle breathing / pier micro-sway, impact shake & dynamic FOV
+    // Living Cinematic Camera: subtle breathing / pier micro-sway, sprint footsteps bobbing, critical tension vibration, fatigue woozy sway & FOV
     this.camShake = Math.max(0, this.camShake - dt * 2.4);
+    if (this.phase === 'fight' && this.tension > 0.72) {
+      const critShake = (this.tension - 0.7) * 1.35;
+      this.camShake = Math.max(this.camShake, critShake);
+    }
     const breathSway = Math.sin(this.t * 1.35) * 0.008;
-    const rollSway = Math.sin(this.t * 0.95) * 0.0038 + Math.cos(this.t * 1.7) * 0.0022;
+    const walkBobY =
+      this.playerSpeed > 0 && !this.isSwimming
+        ? Math.abs(Math.sin(this.walkPhase)) * (this.moveSprint ? 0.048 : 0.02)
+        : 0;
+    const walkBobRoll =
+      this.playerSpeed > 0 && !this.isSwimming
+        ? Math.sin(this.walkPhase) * (this.moveSprint ? 0.016 : 0.006)
+        : 0;
+    const fatigueSway = this.tiredDebuff ? Math.sin(this.t * 1.65) * 0.018 : 0;
+    const rollSway = Math.sin(this.t * 0.95) * 0.0038 + Math.cos(this.t * 1.7) * 0.0022 + fatigueSway;
     const shakeSq = this.camShake * this.camShake;
     const sx = (Math.sin(this.t * 47.0) + Math.cos(this.t * 31.0)) * 0.032 * shakeSq;
     const sy = (Math.cos(this.t * 53.0) + Math.sin(this.t * 23.0)) * 0.028 * shakeSq;
     if (!isThird) {
-      this.cam.position.y += breathSway + sy;
+      this.cam.position.y += breathSway + walkBobY + sy;
       this.cam.position.x += sx;
-      this.cam.rotation.z += rollSway + sx * 0.85;
+      this.cam.rotation.z += rollSway + walkBobRoll + sx * 0.85;
     } else if (shakeSq > 0.0005) {
       this.cam.position.x += sx * 0.8;
       this.cam.position.y += sy * 0.8;
@@ -5663,7 +6527,7 @@ export class FishingEngine {
     } else if (this.phase === 'fight') {
       targetFov = 58 + Math.max(0, this.tension - 0.42) * 9.5 + (this.fightJumpT > 0 ? 3.2 : 0);
     } else if (this.phase === 'idle' && this.moveSprint && this.playerSpeed > 0) {
-      targetFov = 60.2;
+      targetFov = 62.0;
     }
     this.camFov = THREE.MathUtils.damp(this.camFov, targetFov, 7, dt);
     if (Math.abs(this.cam.fov - this.camFov) > 0.04) {
@@ -5673,6 +6537,7 @@ export class FishingEngine {
 
     let bend = -1.14;
     let rodFlex = 0;
+    let rodTipSideFlex = 0;
 
     if (this.phase === 'charge') {
       this.castPower += this.castDir * dt * 1.1;
@@ -5687,18 +6552,29 @@ export class FishingEngine {
       bend = -1.14 + this.castPower * 0.42;
       rodFlex = -this.castPower * 0.06;
 
-      // Show cast aim ring on water!
+      // Show cast aim ring on water (or inside the ice hole in winter)
       const previewDist = computeCastDistance(this.castPower, this.save.rod);
       this.castPreviewDist = previewDist;
       const drift = computeWindDrift(previewDist, this.windDir, this.wind + loc.wb);
-      const ax = this.playerPos.x - Math.sin(this.yaw) * previewDist + Math.cos(this.yaw) * drift;
-      const az = this.playerPos.z - Math.cos(this.yaw) * previewDist - Math.sin(this.yaw) * drift;
-      const aimSurf = waveSurfaceAt(ax, az, this.t, this.wind);
+      let ax = this.playerPos.x - Math.sin(this.yaw) * previewDist + Math.cos(this.yaw) * drift;
+      let az = this.playerPos.z - Math.cos(this.yaw) * previewDist - Math.sin(this.yaw) * drift;
+      if (this.save.season === 3) {
+        const angleOffset = Math.sin(this.yaw) * 0.6;
+        const holeRad = 0.25 + this.castPower * 1.65;
+        ax = -Math.sin(angleOffset) * holeRad;
+        az = -7.5 - Math.cos(angleOffset) * holeRad * 0.75;
+      }
+      const aimSurf =
+        this.save.season === 3
+          ? { height: 0, pitch: 0, roll: 0 }
+          : waveSurfaceAt(ax, az, this.t, this.wind);
       this.aimRing.visible = true;
       this.aimRing.position.set(ax, aimSurf.height + 0.06, az);
       this.aimRing.rotation.x = aimSurf.pitch;
       this.aimRing.rotation.z = aimSurf.roll;
-      const nearSpot = Math.hypot(ax - this.hotspot.position.x, az - this.hotspot.position.z) < 2.8;
+      const nearSpot =
+        this.save.season !== 3 &&
+        Math.hypot(ax - this.hotspot.position.x, az - this.hotspot.position.z) < 2.8;
       (this.aimRing.material as THREE.MeshBasicMaterial).color.setHex(nearSpot ? 0x69ffa0 : 0x8ff4ff);
       this.aimRing.scale.setScalar(nearSpot ? 1.25 + Math.sin(this.t * 8) * 0.1 : 1);
     }
@@ -5711,8 +6587,12 @@ export class FishingEngine {
       bend = -1.14 - 0.22 * (1 - k);
       if (k >= 1) {
         this.inHotspot =
+          this.save.season !== 3 &&
           Math.hypot(this._vTarget.x - this.hotspot.position.x, this._vTarget.z - this.hotspot.position.z) < 2.8;
-        const surf = waveSurfaceAt(this._vTarget.x, this._vTarget.z, this.t, this.wind);
+        const surf =
+          this.save.season === 3
+            ? { height: 0, pitch: 0, roll: 0 }
+            : waveSurfaceAt(this._vTarget.x, this._vTarget.z, this.t, this.wind);
         this.bobY = surf.height - 0.18;
         this.bobVelY = -2.2;
         this.ripple(this._vTarget.x, this._vTarget.z, 2.2, 1.4);
@@ -5737,6 +6617,8 @@ export class FishingEngine {
           hour: this.hour,
           weatherIdx: this.weatherIdx,
           chumBoost: this.chumBoost,
+          chumKind: this.save.activeChum || 'chum',
+          boatTier: this.save.boat || 0,
           inHotspot: this.inHotspot,
         });
         this.fishIdx = pickSpeciesIndex(weights);
@@ -5750,11 +6632,15 @@ export class FishingEngine {
     }
 
     if (this.phase === 'wait' || this.phase === 'nibble' || this.phase === 'bite') {
-      // Wind-driven subtle surface drift while waiting
-      if (this.phase === 'wait') {
+      // Wind-driven subtle surface drift while waiting (disabled on calm ice-hole water)
+      if (this.phase === 'wait' && this.save.season !== 3) {
         this._vTarget.x += this.windDir * this.wind * 0.08 * dt;
+        this.clampTargetClearOfBoat(this._vTarget);
       }
-      const surf = waveSurfaceAt(this._vTarget.x, this._vTarget.z, this.t, this.wind);
+      const surf =
+        this.save.season === 3
+          ? { height: 0, pitch: 0, roll: 0 }
+          : waveSurfaceAt(this._vTarget.x, this._vTarget.z, this.t, this.wind);
       let targetBobY = surf.height + 0.06;
 
       if (this.phase === 'wait') {
@@ -5796,12 +6682,14 @@ export class FishingEngine {
       this.bob.position.set(this._vTarget.x, this.bobY, this._vTarget.z);
       this.bob.rotation.x = surf.pitch * 0.9;
       this.bob.rotation.z = surf.roll * 0.9;
-
-      this.tipPos(this._vTmp);
-      this.drawLine(this._vTmp, this.bob.position, 0.65);
     } else {
       this.rodRig.bellGroup.rotation.z = 0;
     }
+
+    let lineTargetWorld: THREE.Vector3 | null = null;
+    let lineSag = 0;
+    let lineVib = 0;
+    let lineBow = 0;
 
     if (this.phase === 'fight') {
       this.save.energy = Math.max(0, this.save.energy - dt * 0.5);
@@ -5811,20 +6699,25 @@ export class FishingEngine {
       // Gentle return toward center when player isn't actively steering
       this.rodLean += (0 - this.rodLean) * Math.min(1, dt * 1.15);
 
+      // Fatigue rhythm: surges shorten as fish tires, rest windows become longer
       this.pullT -= dt;
       if (this.pullT <= 0) {
         this.pull = !this.pull;
-        this.pullT = this.pull ? 0.75 + Math.random() * 1.15 : 0.75 + Math.random() * 1.1;
+        const fatigueRatio = 0.45 + 0.55 * this.fishStamina;
+        this.pullT = this.pull
+          ? (0.65 + Math.random() * 1.05) * fatigueRatio
+          : (0.85 + Math.random() * 1.1) * (1.25 - 0.35 * this.fishStamina);
         if (this.pull) {
           this.fishPullDir = Math.random() < 0.5 ? -1 : 1;
+          this.spawnSplash(this.bob.position.x, this.bob.position.z, 6, 0.75);
         } else {
           this.fishPullDir = 0;
         }
       }
 
-      // Surface breach jump event on strong fish
+      // Surface breach jump event on strong fish (only on open water, not through ice hole)
       this.nextJumpCooldown -= dt;
-      if (this.fightJumpT <= 0 && !this.isLoot && this.nextJumpCooldown <= 0 && this.fishStamina > 0.2) {
+      if (this.save.season !== 3 && this.fightJumpT <= 0 && !this.isLoot && this.nextJumpCooldown <= 0 && this.fishStamina > 0.2) {
         this.fightJumpT = 0.95;
         this.nextJumpCooldown = 5.5 + Math.random() * 4;
         this.fightStage = 'jump';
@@ -5842,7 +6735,7 @@ export class FishingEngine {
         }
       }
 
-      const tiredPenalty = this.save.hunger < 15 || this.save.thirst < 15 || this.save.energy < 15 ? 0.72 : 1;
+      const tiredPenalty = this.save.hunger < 25 || this.save.thirst < 25 || this.save.energy < 15 ? 0.72 : 1;
       const step = stepFightPhysics({
         dt,
         tension: this.tension,
@@ -5851,6 +6744,7 @@ export class FishingEngine {
         castDist: this.castDist,
         fishWeight: this.fishWeight,
         rodTier: this.save.rod,
+        lineTier: this.save.line || 0,
         reelTier: this.save.reel,
         reeling: this.reeling,
         pulling: this.pull,
@@ -5872,8 +6766,8 @@ export class FishingEngine {
       this.breakT = step.breakT;
       this.slackT = step.slackT;
 
-      if (this.pull && this.tension > 0.78) {
-        this.camShake = Math.max(this.camShake, (this.tension - 0.75) * 0.45);
+      if (this.pull && this.tension > 0.74) {
+        this.camShake = Math.max(this.camShake, (this.tension - 0.72) * 0.52);
       }
 
       if (this.reeling && this.fightJumpT <= 0) {
@@ -5888,19 +6782,44 @@ export class FishingEngine {
       }
 
       const frac = Math.max(0, this.lineDist) / Math.max(1, this.castDist);
-      const sideSweep = this.fishPullDir * 2.2 * frac + Math.sin(this.t * 2.4) * 1.1 * frac;
-      const bx =
-        this.playerPos.x +
-        (this._vTarget.x - this.playerPos.x) * frac +
-        sideSweep;
-      const bz = this.playerPos.z + (this._vTarget.z - this.playerPos.z) * frac;
-      const surf = waveSurfaceAt(bx, bz, this.t, this.wind);
+      const maxSweep = this.save.season === 3 ? 1.35 : 3.1 * frac;
+      const targetSweep = this.fishPullDir * maxSweep + Math.sin(this.t * 2.6) * (this.save.season === 3 ? 0.35 : 0.95 * frac);
+      const sweepSpring = stepBuoyancy(this.fishSweepX, this.fishSweepVel, targetSweep, 22, 6.2, dt);
+      this.fishSweepX = sweepSpring.pos;
+      this.fishSweepVel = sweepSpring.vel;
+
+      let bx = this.playerPos.x + (this._vTarget.x - this.playerPos.x) * frac + this.fishSweepX;
+      let bz = this.playerPos.z + (this._vTarget.z - this.playerPos.z) * frac;
+      if (this.save.season === 3) {
+        // Keep fighting fish/bobber inside the open ice hole in winter
+        const hdx = bx;
+        const hdz = bz + 7.5;
+        const hr = Math.hypot(hdx, hdz);
+        if (hr > 1.95) {
+          bx = (hdx / hr) * 1.95;
+          bz = -7.5 + (hdz / hr) * 1.95;
+        }
+      } else {
+        this._vTmp.set(bx, 0, bz);
+        this.clampTargetClearOfBoat(this._vTmp);
+        bx = this._vTmp.x;
+        bz = this._vTmp.z;
+      }
+      const surf =
+        this.save.season === 3
+          ? { height: 0, pitch: 0, roll: 0 }
+          : waveSurfaceAt(bx, bz, this.t, this.wind);
       this.bob.position.set(bx, surf.height + 0.04, bz);
 
-      if (tDelta > 0.06 && this.tension > 0.56 && this.sprayBurstCooldown <= 0 && this.save.season !== 3) {
+      // Dynamic water spray & wakes when fish darts left-right or tension spikes
+      if (this.pull && Math.abs(this.fishSweepVel) > 1.3 && this.sprayBurstCooldown <= 0) {
+        this.spawnSplash(bx, bz, 5, 0.7);
+        this.ripple(bx, bz, 1.05, 0.8);
+        this.sprayBurstCooldown = 0.2;
+      } else if (tDelta > 0.06 && this.tension > 0.56 && this.sprayBurstCooldown <= 0) {
         this.spawnSplash(bx, bz, 6, 0.65);
         this.ripple(bx, bz, 0.95, 0.78);
-        this.sprayBurstCooldown = 0.28;
+        this.sprayBurstCooldown = 0.26;
       }
 
       // Show thrashing 3D fish during fight close to pier OR when jumping mid-air!
@@ -5926,7 +6845,7 @@ export class FishingEngine {
       this.ripT -= dt;
       if (this.pull && this.ripT < 0) {
         this.ripple(bx, bz, 1.25, 0.8);
-        this.ripT = 0.28;
+        this.ripT = 0.25;
       }
 
       if (step.outcome === 'break') {
@@ -5937,12 +6856,12 @@ export class FishingEngine {
         this.landCatch();
       }
 
-      bend = -1.14 + this.tension * 0.24;
-      rodFlex = -this.tension * 0.13;
-      if (this.phase === 'fight') {
-        this.tipPos(this._vTmp);
-        this.drawLine(this._vTmp, this.bob.position, 0.15 * (1 - Math.min(1, this.tension)));
-      }
+      const cap = getMaxLineCapacity(this.save.rod, this.save.line || 0);
+      const weightLoad = 0.8 + Math.min(0.65, this.fishWeight / Math.max(1, cap) * 0.55);
+      const tipJitter = this.pull ? Math.sin(this.t * 36) * 0.025 * this.tension : 0;
+      bend = -1.14 + this.tension * 0.28 + tipJitter * 0.4;
+      rodFlex = -this.tension * 0.16 * weightLoad + tipJitter;
+      rodTipSideFlex = -this.fishPullDir * 0.055 * this.tension + this.rodLean * 0.035;
     } else {
       this.rodLean = 0;
     }
@@ -5965,45 +6884,143 @@ export class FishingEngine {
       if (k >= 1) this.showFishCard();
     }
 
-    if (this.phase === 'idle' || this.phase === 'charge') {
-      this.lineMesh.visible = false;
-    }
-
-    this.rodRig.pivot.rotation.x += (bend - this.rodRig.pivot.rotation.x) * Math.min(1, dt * 10);
+    // Update rod & 3rd-person rig poses BEFORE computing exact rod-tip world position for the fishing line!
+    this.rodRig.pivot.rotation.x += (bend - this.rodRig.pivot.rotation.x) * Math.min(1, dt * 11);
     const targetRodYaw = 0.12 - this.rodLean * 0.45;
     const targetRodRoll = 0.16 - this.rodLean * 0.32;
-    this.rodRig.pivot.rotation.y += (targetRodYaw - this.rodRig.pivot.rotation.y) * Math.min(1, dt * 10);
-    this.rodRig.pivot.rotation.z += (targetRodRoll - this.rodRig.pivot.rotation.z) * Math.min(1, dt * 10);
+    this.rodRig.pivot.rotation.y += (targetRodYaw - this.rodRig.pivot.rotation.y) * Math.min(1, dt * 11);
+    this.rodRig.pivot.rotation.z += (targetRodRoll - this.rodRig.pivot.rotation.z) * Math.min(1, dt * 11);
 
     for (let i = 0; i < this.rodRig.rodSegs.length; i++) {
       const seg = this.rodRig.rodSegs[i];
-      seg.rotation.x += (rodFlex * (i * 0.35) - seg.rotation.x) * Math.min(1, dt * 10);
+      const taperFlex = Math.pow((i + 1) / this.rodRig.rodSegs.length, 1.35) * 1.85;
+      seg.rotation.x += (rodFlex * taperFlex - seg.rotation.x) * Math.min(1, dt * 12);
+      seg.rotation.z += (rodTipSideFlex * taperFlex - seg.rotation.z) * Math.min(1, dt * 11);
     }
 
-    // Needs decay + campfire/house comfort bonuses
+    if (isThird) {
+      animatePlayerRig(
+        this.playerRig,
+        this.t,
+        this.walkPhase,
+        this.playerSpeed > 0 ? (this.moveSprint ? 1.32 : 1) : 0,
+        this.playerPitch,
+        !this.isSwimming && (this.isOnPier || this.phase !== 'idle'),
+        this.phase === 'charge' ? this.castPower : 0,
+        this.rodLean,
+        Math.min(1, Math.abs(rodFlex) * 4.5),
+        this.isSwimming,
+        this.isDiving
+      );
+    }
+
+    // Synchronize fishing line strictly from bending rod tip -> bobber / jumping fish
+    if (this.phase === 'fly') {
+      lineTargetWorld = this.bob.position;
+      lineSag = 0.25 * (1 - Math.min(1, this.castT));
+      lineVib = 0;
+      lineBow = 0;
+    } else if (this.phase === 'wait' || this.phase === 'nibble' || this.phase === 'bite') {
+      lineTargetWorld = this.bob.position;
+      const dist = this.bob.position.distanceTo(this.playerPos);
+      const baseSag = Math.min(1.25, Math.max(0.24, dist * 0.042));
+      lineSag = this.twitchAnimT > 0 ? baseSag * 0.25 : baseSag;
+      lineVib = this.phase === 'bite' ? 0.012 : 0;
+      lineBow = this.windDir * this.wind * 0.22;
+    } else if (this.phase === 'fight') {
+      lineTargetWorld =
+        this.fightFishMesh && this.fightFishMesh.visible && this.fightJumpT > 0
+          ? this.fightFishMesh.position
+          : this.bob.position;
+      const taut = Math.max(0, Math.min(1, this.tension));
+      lineSag = Math.pow(1 - taut, 1.8) * 0.42 + 0.012;
+      lineVib = taut > 0.48 ? (taut - 0.45) * 0.042 : 0;
+      lineBow = this.fishSweepX * 0.14;
+    }
+
+    if (lineTargetWorld && this.bob.visible) {
+      this.lineMesh.visible = true;
+      this.tipPos(this._vTmp);
+      this.drawLine(this._vTmp, lineTargetWorld, lineSag, lineVib, lineBow);
+    } else if (this.phase === 'idle' || this.phase === 'charge') {
+      this.lineMesh.visible = false;
+    }
+
+    // Update live bobber & line-movement ripples in the water shader
+    const inWater =
+      !this.inShop &&
+      !this.inHouse &&
+      !this.inspectFish &&
+      (this.phase === 'wait' || this.phase === 'nibble' || this.phase === 'bite' || this.phase === 'fight');
+    if (inWater && this.bob.visible) {
+      const bx = this.bob.position.x;
+      const bz = this.bob.position.z;
+      const bobSpeed = Math.hypot(bx - this.prevBobX, bz - this.prevBobZ) / Math.max(0.005, dt);
+      this.prevBobX = bx;
+      this.prevBobZ = bz;
+
+      let bobActivity = 0.28 + Math.min(0.65, Math.abs(this.bobVelY) * 0.35);
+      if (this.phase === 'nibble') bobActivity = 0.78 + Math.abs(Math.sin(this.t * 12)) * 0.35;
+      else if (this.phase === 'bite') bobActivity = 1.3;
+      else if (this.phase === 'fight') bobActivity = 0.72 + Math.min(1.1, bobSpeed * 0.24);
+      if (this.twitchAnimT > 0) bobActivity += 0.55;
+
+      this._bobberPosU.set(bx, bz, bobActivity);
+
+      // Line-water entry point sits slightly ahead of the bobber toward the angler
+      const lx = bx + (this.playerPos.x - bx) * 0.1;
+      const lz = bz + (this.playerPos.z - bz) * 0.1;
+      const targetLineMotion = Math.min(
+        1.6,
+        bobSpeed * 0.32 +
+          (this.reeling ? 0.42 : 0) +
+          (this.twitchAnimT > 0 ? 0.85 : 0) +
+          (this.phase === 'fight' ? Math.abs(this.rodLean) * 0.28 + (this.pull ? 0.35 : 0) : 0) +
+          this.wind * 0.14
+      );
+      this.lineMotionSmooth += (targetLineMotion - this.lineMotionSmooth) * Math.min(1, dt * 8);
+      this._lineEntryU.set(lx, lz, this.lineMotionSmooth, 0);
+    } else {
+      this._bobberPosU.set(0, 0, 0);
+      this._lineEntryU.set(0, 0, 0, 0);
+      this.lineMotionSmooth = 0;
+      this.prevBobX = this.bob.position.x;
+      this.prevBobZ = this.bob.position.z;
+    }
+
+    // Needs decay + campfire/house comfort bonuses + exhaustion collapse at 0%
     this.needClock += dt;
     this.warnCooldown = Math.max(0, this.warnCooldown - dt);
-    if (this.needClock >= 2) {
+    if (this.needClock >= 1.6) {
       this.needClock = 0;
-      const nearFire = night > 0.35 && this.phase === 'idle';
+      const nearFire = night > 0.35 && this.phase === 'idle' && !this.isSwimming;
       const houseBonuses = computeHouseBonuses(this.save.house);
-      const decayed = applyNeedDecay(this.save, this.save.season, nearFire);
+      const decayed = applyNeedDecay(this.save, this.save.season, nearFire, {
+        sprinting: this.moveSprint && this.playerSpeed > 0.1,
+        fighting: this.phase === 'fight',
+        swimming: this.isSwimming,
+        regenBoost: this.staminaRegenBoostT > 0,
+      });
       this.save.hunger = decayed.hunger;
       this.save.thirst = decayed.thirst;
       const eDelta = decayed.energy - this.save.energy;
       this.save.energy = eDelta < 0
         ? Math.max(0, this.save.energy + eDelta * houseBonuses.energyDecayMul)
         : decayed.energy;
+      if (this.save.hunger <= 0 || this.save.thirst <= 0) {
+        this.triggerExhaustionCollapse();
+        return;
+      }
       if (this.warnCooldown <= 0) {
         if (this.save.energy < 18) {
           this.toast('😴 Глаза слипаются! Отдохни в палатке ⛺ или дома 🏠', 2400);
           this.warnCooldown = 18;
-        } else if (this.save.thirst < 20) {
-          this.toast('💧 Сильная жажда! Выпей воды в рюкзаке 🎒', 2400);
-          this.warnCooldown = 18;
-        } else if (this.save.hunger < 20) {
-          this.toast('🍔 Проголодался! Перекуси в рюкзаке 🎒', 2400);
-          this.warnCooldown = 18;
+        } else if (this.save.thirst < 25) {
+          this.toast('💧 Жажда <25%! Выпей воды или чая — скорость снижена', 2400);
+          this.warnCooldown = 16;
+        } else if (this.save.hunger < 25) {
+          this.toast('🍔 Голод <25%! Перекуси — скорость снижена', 2400);
+          this.warnCooldown = 16;
         }
       }
       persistSaveState(this.save);

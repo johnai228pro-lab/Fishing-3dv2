@@ -716,6 +716,7 @@ export function createHouseEnvironment(
     level: 0,
     items: { bed: 0, pc: 0, kitchen: 0, trophyWall: 0, tv: 0 },
     pcForecastBoost: 0,
+    pcLastUsedAt: 0,
   };
 
   function setTextureQuality(nextTexSize: number) {
