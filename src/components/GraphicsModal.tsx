@@ -4,6 +4,7 @@ import type {
   AoMode,
   ColorGradeId,
   ControlMode,
+  FpsLimit,
   GfxQuality,
   GfxSettings,
   GraphicsPreset,
@@ -20,6 +21,8 @@ interface GraphicsModalProps {
   onToggleGodRays: () => void;
   /** live-applies individual options (no scene reload); switches the preset to «Своя» */
   onChangeGfx: (patch: Partial<GfxSettings>) => void;
+  /** frame limiter (saved to localStorage with the profile); does not touch the quality preset */
+  onChangeFpsLimit: (limit: FpsLimit) => void;
   onSelectControlMode: (mode: ControlMode) => void;
   onToggleCamera: () => void;
   onClose: () => void;
@@ -37,6 +40,12 @@ const QUALITIES: Array<{ id: GfxQuality; label: string; desc: string }> = [
   { id: 'high', label: 'Высокая', desc: '1.25x · тени 2048 · контактные тени' },
   { id: 'ultra', label: 'Ультра', desc: '1.5x · N8AO · SMAA · отражения 384' },
   { id: 'custom', label: 'Своя', desc: 'Ваши ползунки ниже' },
+];
+
+const FPS_OPTIONS: Array<{ id: string; label: string }> = [
+  { id: '30', label: '30 FPS · экономия батареи' },
+  { id: '60', label: '60 FPS · рекомендуется' },
+  { id: '0', label: 'Без лимита · для 120+ Гц' },
 ];
 
 const SHADOW_OPTIONS: Array<{ id: ShadowQuality; label: string }> = [
@@ -151,6 +160,7 @@ export const GraphicsModal: React.FC<GraphicsModalProps> = ({
   onSelectGfxQuality,
   onToggleGodRays,
   onChangeGfx,
+  onChangeFpsLimit,
   onSelectControlMode,
   onToggleCamera,
   onClose,
@@ -243,6 +253,22 @@ export const GraphicsModal: React.FC<GraphicsModalProps> = ({
                 Любой ползунок ниже применяется сразу, без перезагрузки сцены, и сохраняется в профиле «Своя».
               </p>
             </div>
+
+            <section className="rounded-xl bg-white/5 border border-white/10 p-3 space-y-3">
+              <div className="text-xs font-extrabold text-emerald-300">⏱️ Ограничение FPS</div>
+              <Segmented
+                label="Частота кадров"
+                testId="gfx-fps-limit"
+                value={String(save.fpsLimit)}
+                options={FPS_OPTIONS.map((o) => ({ id: o.id, label: o.label }))}
+                cols="grid-cols-1 sm:grid-cols-3"
+                onChange={(v) => onChangeFpsLimit(v === '30' ? 30 : v === '0' ? 0 : 60)}
+              />
+              <p className="text-[10px] text-slate-500 leading-snug">
+                60 FPS снижает нагрев и нагрузку на видеокарту; 30 FPS заметно продлевает работу от батареи. «Без лимита» имеет смысл
+                только на мониторах 120+ Гц.
+              </p>
+            </section>
 
             <section className="rounded-xl bg-white/5 border border-white/10 p-3 space-y-3">
               <div className="text-xs font-extrabold text-sky-300">🖼️ Изображение</div>
