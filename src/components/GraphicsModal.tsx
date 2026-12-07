@@ -40,7 +40,7 @@ const QUALITIES: Array<{ id: GfxQuality; label: string; desc: string }> = [
   { id: 'low', label: 'Низкая', desc: '0.85x · тени 512 · без AO · макс. FPS' },
   { id: 'medium', label: 'Средняя', desc: '1.0x моб / 1.15x · отражения 256 · FXAA' },
   { id: 'high', label: 'Высокая', desc: '1.25x · тени 2048 · контактные тени' },
-  { id: 'ultra', label: 'Ультра', desc: '1.5x · N8AO · SMAA · отражения 512' },
+  { id: 'ultra', label: 'Ультра', desc: '1.2x моб / 1.5x · N8AO · FXAA · отражения 512' },
   { id: 'max', label: 'Максимум', desc: '1.65x · N8AO · SMAA · отражения 768' },
   { id: 'custom', label: 'Своя', desc: 'Ваши ползунки ниже' },
 ];
