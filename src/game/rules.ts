@@ -5,6 +5,7 @@ import {
   HOUSE_ITEMS,
   HOUSE_LEVELS,
   LOCATIONS,
+  MOBILE_BALANCED_GFX,
   QUESTS,
   ROD_CAP,
   SEASON_MUL,
@@ -14,6 +15,7 @@ import type {
   CameraView,
   ControlMode,
   FoodId,
+  FpsLimit,
   GfxQuality,
   GfxSettings,
   GraphicsPreset,
@@ -777,6 +779,30 @@ export function findNearestInteractable(
 const clampNum = (v: unknown, lo: number, hi: number, fallback: number): number =>
   typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : fallback;
 
+let mobileDeviceCache: boolean | null = null;
+
+/** Phone / tablet / Android WebView (Capacitor). A touch laptop with a mouse is not counted. Cached after the first call. */
+export function isMobileDevice(): boolean {
+  if (mobileDeviceCache !== null) return mobileDeviceCache;
+  let res = false;
+  try {
+    if (typeof navigator !== 'undefined') {
+      const ua = navigator.userAgent || '';
+      const coarse =
+        typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+      res = /Android|iPhone|iPad|iPod|Mobile|Capacitor/i.test(ua) || (navigator.maxTouchPoints > 0 && coarse);
+    }
+  } catch {
+    res = false;
+  }
+  mobileDeviceCache = res;
+  return res;
+}
+
+export function sanitizeFpsLimit(v: unknown, fallback: FpsLimit = 60): FpsLimit {
+  return v === 0 || v === 30 || v === 60 ? v : fallback;
+}
+
 /** Validates untrusted (localStorage) graphics options; anything missing or out of range falls back. */
 export function sanitizeGfxSettings(raw: unknown, fallback: GfxSettings): GfxSettings {
   const r = (raw && typeof raw === 'object' ? raw : {}) as Partial<Record<keyof GfxSettings, unknown>>;
@@ -809,7 +835,7 @@ export function gfxSettingsForQuality(quality: GfxQuality, custom: GfxSettings |
 export function loadSaveState(): SaveState {
   try {
     const raw = localStorage.getItem('fish3d_rt');
-    if (!raw) return structuredClone(DEFAULT_SAVE);
+    if (!raw) return freshSave();
     const parsed = JSON.parse(raw) as Partial<SaveState>;
     const validGfx: GraphicsPreset =
       parsed.gfxMode === 'off' || parsed.gfxMode === 'rt' || parsed.gfxMode === 'pt'
@@ -845,6 +871,7 @@ export function loadSaveState(): SaveState {
       gfxQuality: validQuality,
       gfx: validGfxSettings,
       gfxCustom: validGfxCustom,
+      fpsLimit: sanitizeFpsLimit(parsed.fpsLimit),
       controlMode: validControl,
       cameraView: validCamera,
       godRays: typeof parsed.godRays === 'boolean' ? parsed.godRays : true,
@@ -867,8 +894,19 @@ export function loadSaveState(): SaveState {
       lic: Array.isArray(parsed.lic) && parsed.lic.length ? parsed.lic : [0],
     };
   } catch {
-    return structuredClone(DEFAULT_SAVE);
+    return freshSave();
   }
+}
+
+/** Brand-new profile. On phones the first launch gets the balanced mobile graphics set (shown as «Своя»). */
+function freshSave(): SaveState {
+  const save = structuredClone(DEFAULT_SAVE);
+  if (isMobileDevice()) {
+    save.gfxQuality = 'custom';
+    save.gfx = { ...MOBILE_BALANCED_GFX };
+    save.gfxCustom = { ...MOBILE_BALANCED_GFX };
+  }
+  return save;
 }
 
 export function persistSaveState(state: SaveState): void {

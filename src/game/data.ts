@@ -430,6 +430,25 @@ export const GFX_PRESETS: Record<'low' | 'medium' | 'high' | 'ultra', GfxSetting
   },
 };
 
+/**
+ * First-launch profile for phones / Android WebView: sky reflections (cheap Fresnel shader, no second scene pass),
+ * no N8AO / Bloom / AA so the renderer takes the direct path without the HalfFloat post chain, 1024 shadows.
+ */
+export const MOBILE_BALANCED_GFX: GfxSettings = {
+  renderScale: 1.15,
+  shadows: 'medium',
+  waterReflections: 'sky',
+  reflectionRes: 256,
+  ao: 'off',
+  aoIntensity: 0.6,
+  vegetation: 0.6,
+  bloom: 0,
+  aa: 'off',
+  grading: 'natural',
+  exposure: 1,
+  saturation: 1,
+};
+
 export const DEFAULT_SAVE: SaveState = {
   money: 220,
   xp: 0,
@@ -459,6 +478,7 @@ export const DEFAULT_SAVE: SaveState = {
   gfxQuality: 'medium',
   gfx: { ...GFX_PRESETS.medium },
   gfxCustom: null,
+  fpsLimit: 60,
   godRays: true,
   bloom: true,
   silentMode: false,

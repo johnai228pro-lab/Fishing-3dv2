@@ -23,6 +23,9 @@ export type AoMode = 'off' | 'low' | 'high';
 export type AntiAliasMode = 'off' | 'fxaa' | 'smaa';
 export type ColorGradeId = 'natural' | 'warm' | 'nordic' | 'summer' | 'vintage';
 
+/** Frame-rate cap: 30 (battery saver), 60 (default, cooler GPU) or 0 = uncapped (120+ Hz monitors). */
+export type FpsLimit = 0 | 30 | 60;
+
 /** Every live-tunable graphics option. Persisted in the save (localStorage) and applied without reloading the scene. */
 export interface GfxSettings {
   /** 0.70 – 1.75, relative render resolution (1.15 = default) */
@@ -121,6 +124,8 @@ export interface SaveState {
   gfx: GfxSettings;
   /** last «Своя» configuration, restored when the player picks the custom preset again */
   gfxCustom: GfxSettings | null;
+  /** frame limiter; independent of the quality presets, so switching a preset never resets it */
+  fpsLimit: FpsLimit;
   godRays: boolean;
   bloom: boolean;
   silentMode: boolean;
