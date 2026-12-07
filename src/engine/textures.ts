@@ -1503,36 +1503,21 @@ export interface TriplanarWetOptions {
 }
 
 const VORONOI_GLSL = /* glsl */ `
-vec2 vrHash2(vec2 p) {
-  p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
-  return fract(sin(p) * 43758.5453);
-}
-float vrCausticLayer(vec2 p, float t) {
-  vec2 n = floor(p);
-  vec2 f = fract(p);
-  float md = 8.0;
-  float md2 = 8.0;
-  for (int j = -1; j <= 1; j++) {
-    for (int i = -1; i <= 1; i++) {
-      vec2 g = vec2(float(i), float(j));
-      vec2 o = vrHash2(n + g);
-      o = 0.5 + 0.42 * sin(t + 6.2831 * o);
-      vec2 r = g + o - f;
-      float d = dot(r, r);
-      if (d < md) {
-        md2 = md;
-        md = d;
-      } else if (d < md2) {
-        md2 = d;
-      }
-    }
-  }
-  return smoothstep(0.18, 0.0, sqrt(md2) - sqrt(md));
+float vrWaveBand(vec2 p, float t) {
+  vec2 a = vec2(
+    p.x * 1.15 + sin(p.y * 0.85 + t * 1.1) * 0.65,
+    p.y * 1.15 - cos(p.x * 0.78 - t * 0.95) * 0.65
+  );
+  float w1 = sin(a.x * 2.1 + a.y * 1.7 + t * 1.45);
+  float w2 = cos(a.x * 1.85 - a.y * 2.35 - t * 1.25);
+  float ridge = clamp(1.0 - abs(w1 + w2) * 0.5, 0.0, 1.0);
+  float r2 = ridge * ridge;
+  return r2 * r2;
 }
 float voronoiCaustics(vec2 xz, float t) {
-  float cA = vrCausticLayer(xz * 0.72 + vec2(t * 0.14, -t * 0.09), t * 1.4);
-  float cB = vrCausticLayer(xz * 1.05 - vec2(t * 0.11, t * 0.13) + vec2(4.2, 1.9), t * 1.15);
-  return clamp((cA * 0.6 + cB * 0.65), 0.0, 1.0);
+  float cA = vrWaveBand(xz * 0.94 + vec2(t * 0.12, -t * 0.08), t);
+  float cB = vrWaveBand(xz * 1.36 - vec2(t * 0.09, t * 0.11) + vec2(3.1, 1.7), t * 0.88);
+  return clamp(cA * 0.62 + cB * 0.65, 0.0, 1.0);
 }
 `;
 

@@ -10,15 +10,16 @@ export interface WaterSystem {
   textureMatrix: THREE.Matrix4;
   triggerRipple: (x: number, z: number, amp?: number) => void;
   /**
-   * Renders the planar mirror pass. Runs on every 2nd call only (the RT keeps the previous result in
-   * between) unless `force` is set. Returns true when a pass was actually rendered.
+   * Renders the planar mirror pass. Runs every 3rd frame (or 4th while the camera is rotating) unless
+   * `force` is set. Returns true when a pass was actually rendered.
    */
   updateReflection: (
     renderer: THREE.WebGLRenderer,
     scene: THREE.Scene,
     mainCam: THREE.PerspectiveCamera,
     hideOnReflect: THREE.Object3D[],
-    force?: boolean
+    force?: boolean,
+    isCameraRotating?: boolean
   ) => boolean;
   /** 0 = basic glints only, 1 = sky reflection, 2 = real planar reflection */
   setReflectionMode: (mode: 0 | 1 | 2) => void;
@@ -257,37 +258,22 @@ export function createWaterSystem(
         return v;
       }
 
-      // Double Voronoi cellular interference for crisp underwater caustics
-      vec2 wVrHash2(vec2 p) {
-        p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
-        return fract(sin(p) * 43758.5453);
-      }
-      float wVrCell(vec2 p, float t) {
-        vec2 n = floor(p);
-        vec2 f = fract(p);
-        float md = 8.0;
-        float md2 = 8.0;
-        for (int j = -1; j <= 1; j++) {
-          for (int i = -1; i <= 1; i++) {
-            vec2 g = vec2(float(i), float(j));
-            vec2 o = wVrHash2(n + g);
-            o = 0.5 + 0.42 * sin(t + 6.2831 * o);
-            vec2 r = g + o - f;
-            float d = dot(r, r);
-            if (d < md) {
-              md2 = md;
-              md = d;
-            } else if (d < md2) {
-              md2 = d;
-            }
-          }
-        }
-        return smoothstep(0.18, 0.0, sqrt(md2) - sqrt(md));
+      // Fast analytical wave-interference caustics (zero nested loops, bright refractive light webs)
+      float causticWaveBand(vec2 p, float t) {
+        vec2 a = vec2(
+          p.x * 1.15 + sin(p.y * 0.85 + t * 1.1) * 0.65,
+          p.y * 1.15 - cos(p.x * 0.78 - t * 0.95) * 0.65
+        );
+        float w1 = sin(a.x * 2.1 + a.y * 1.7 + t * 1.45);
+        float w2 = cos(a.x * 1.85 - a.y * 2.35 - t * 1.25);
+        float ridge = clamp(1.0 - abs(w1 + w2) * 0.5, 0.0, 1.0);
+        float r2 = ridge * ridge;
+        return r2 * r2;
       }
       float doubleVoronoiCaustic(vec2 xz, float t) {
-        float c1 = wVrCell(xz * 0.68 + vec2(t * 0.14, -t * 0.09), t * 1.35);
-        float c2 = wVrCell(xz * 0.98 - vec2(t * 0.11, t * 0.12) + vec2(3.4, 2.1), t * 1.15);
-        return clamp(c1 * 0.58 + c2 * 0.62, 0.0, 1.0);
+        float c1 = causticWaveBand(xz * 0.92 + vec2(t * 0.12, -t * 0.08), t);
+        float c2 = causticWaveBand(xz * 1.34 - vec2(t * 0.09, t * 0.11) + vec2(2.7, 1.4), t * 0.88);
+        return clamp(c1 * 0.62 + c2 * 0.65, 0.0, 1.0);
       }
 
       void main() {
@@ -540,11 +526,13 @@ export function createWaterSystem(
     scene: THREE.Scene,
     mainCam: THREE.PerspectiveCamera,
     hideOnReflect: THREE.Object3D[],
-    force = false
+    force = false,
+    isCameraRotating = false
   ): boolean {
-    // Half-rate update (every 2nd frame): the RT and its texture matrix stay untouched on odd frames, so they always match.
+    // Throttled planar update: every 3rd frame (every 4th while the camera rotates) to slash mobile fill/draw cost
     reflFrame++;
-    if (!force && !forceNext && (reflFrame & 1) === 1) return false;
+    const interval = isCameraRotating ? 4 : 3;
+    if (!force && !forceNext && reflFrame % interval !== 0) return false;
     forceNext = false;
 
     mainCam.updateMatrixWorld();
@@ -570,7 +558,7 @@ export function createWaterSystem(
     textureMatrix.multiply(mirrorCam.projectionMatrix);
     textureMatrix.multiply(mirrorCam.matrixWorldInverse);
 
-    // Small particles, grass, rod and the aim ring are skipped in the mirror pass (they are invisible at 256–384px anyway)
+    // Small particles, grass, shore rocks, rod and the aim ring are skipped in the mirror pass
     const hideN = hideOnReflect.length;
     for (let i = 0; i < hideN; i++) {
       _hiddenPrev[i] = hideOnReflect[i].visible;
@@ -580,16 +568,19 @@ export function createWaterSystem(
 
     const prevRT = renderer.getRenderTarget();
     const prevClip = renderer.clippingPlanes;
+    const prevShadowEnabled = renderer.shadowMap.enabled;
     const prevShadowAuto = renderer.shadowMap.autoUpdate;
     const prevShadowFlag = renderer.shadowMap.needsUpdate;
+    renderer.shadowMap.enabled = false;
     renderer.shadowMap.autoUpdate = false;
-    renderer.shadowMap.needsUpdate = false; // never re-render the sun shadow map for the mirror pass
+    renderer.shadowMap.needsUpdate = false; // never evaluate/render shadows in the mirror pass
     renderer.clippingPlanes = _clipPlanes;
     renderer.setRenderTarget(reflectionRT);
     renderer.clear();
     renderer.render(scene, mirrorCam);
     renderer.setRenderTarget(prevRT);
     renderer.clippingPlanes = prevClip;
+    renderer.shadowMap.enabled = prevShadowEnabled;
     renderer.shadowMap.autoUpdate = prevShadowAuto;
     renderer.shadowMap.needsUpdate = prevShadowFlag;
 

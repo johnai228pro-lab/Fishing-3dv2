@@ -134,7 +134,6 @@ import {
   enableEonDiffuse,
   sharedWorldEnvUniforms,
   makeCausticsTexture,
-  makeCloudTexture,
   makeGodRayTexture,
   makeHaloTexture,
   makeLilyPadTextures,
@@ -344,7 +343,7 @@ export class FishingEngine {
   private gradeEffect: CinemaGradeEffect | null = null;
   private vignetteEffect: VignetteEffect | null = null;
   private smaaPass: EffectPass | null = null;
-  private fxaaPass: EffectPass | null = null;
+  private hdrHasFxaa = false;
   private fxaaEffect: FXAAEffect | null = null;
   private exposureEffect: ExposureEffect | null = null;
   private frameNo = 0;
@@ -400,6 +399,9 @@ export class FishingEngine {
   private castDir = 1;
   private reeling = false;
   private yaw = 0;
+  private targetYaw = 0;
+  private targetPlayerPitch = -0.12;
+  private camRotatingTimer = 0;
   private tension = 0.2;
   private lineDist = 0;
   private castDist = 0;
@@ -476,10 +478,14 @@ export class FishingEngine {
   private bigFishChance = 0;
   private shopPos = new THREE.Vector3(0, 0, 4.7);
   private shopYaw = 0;
+  private targetShopYaw = 0;
   private shopPitch = -0.04;
+  private targetShopPitch = -0.04;
   private housePos = new THREE.Vector3(0, 0, 4.1);
   private houseYaw = 0;
+  private targetHouseYaw = 0;
   private housePitch = -0.06;
+  private targetHousePitch = -0.06;
   private moveX = 0;
   private moveY = 0;
   private moveSprint = false;
@@ -591,8 +597,6 @@ export class FishingEngine {
   private rainbowArc!: THREE.Mesh;
   private rainbowMat!: THREE.MeshBasicMaterial;
   private postRainTimer = 0;
-  private clouds: Array<{ s: THREE.Sprite; spd: number }> = [];
-  private cloudMat!: THREE.SpriteMaterial;
   private particleTex!: THREE.CanvasTexture;
 
   private worldSets: {
@@ -642,6 +646,7 @@ export class FishingEngine {
   private farMountainMat!: THREE.MeshStandardMaterial;
   private reedIM!: THREE.InstancedMesh;
   private grassIM!: THREE.InstancedMesh;
+  private smallRockIM!: THREE.InstancedMesh;
   private leaves: THREE.Group[] = [];
   private causticsPlane!: THREE.Mesh;
   private causticsTex!: THREE.CanvasTexture;
@@ -834,7 +839,7 @@ export class FishingEngine {
         weight: 0.24,
         exposure: 0.42,
         clampMax: 0.78,
-        samples: 45,
+        samples: this.isMobile ? 20 : 28,
         kernelSize: KernelSize.SMALL,
       });
       this.godRaysPass = new EffectPass(this.cam, this.godRaysEffect);
@@ -856,20 +861,10 @@ export class FishingEngine {
         offset: 0.34,
         darkness: initProf.vignetteOpacity,
       });
-      this.hdrPass = new EffectPass(
-        this.cam,
-        this.bloomEffect,
-        this.exposureEffect,
-        this.toneMappingEffect,
-        this.gradeEffect,
-        this.vignetteEffect
-      );
-      this.composer.addPass(this.hdrPass);
-
       this.fxaaEffect = new FXAAEffect();
-      this.fxaaPass = new EffectPass(this.cam, this.fxaaEffect);
-      this.fxaaPass.enabled = false;
-      this.composer.addPass(this.fxaaPass);
+      this.hdrHasFxaa = this.effectiveAaMode() === 'fxaa';
+      this.hdrPass = this.createHdrPass(this.hdrHasFxaa);
+      this.composer.addPass(this.hdrPass);
 
       this.smaaEffect = new SMAAEffect({
         preset: SMAAPreset.HIGH,
@@ -910,12 +905,45 @@ export class FishingEngine {
     this.scheduleNextFrame();
   }
 
+  private createHdrPass(withFxaa: boolean): EffectPass {
+    const effects: Effect[] = [];
+    if (withFxaa && this.fxaaEffect) effects.push(this.fxaaEffect);
+    if (this.bloomEffect) effects.push(this.bloomEffect);
+    if (this.exposureEffect) effects.push(this.exposureEffect);
+    if (this.toneMappingEffect) effects.push(this.toneMappingEffect);
+    if (this.gradeEffect) effects.push(this.gradeEffect);
+    if (this.vignetteEffect) effects.push(this.vignetteEffect);
+    return new EffectPass(this.cam, ...effects);
+  }
+
+  private rebuildHdrPassIfNeeded(withFxaa: boolean) {
+    if (!this.composer || !this.hdrPass || this.hdrHasFxaa === withFxaa) return;
+    const oldPass = this.hdrPass;
+    const idx = this.composer.passes.indexOf(oldPass);
+    if (idx < 0) return;
+    this.composer.removePass(oldPass);
+    oldPass.fullscreenMaterial.dispose();
+    this.hdrPass = this.createHdrPass(withFxaa);
+    this.hdrHasFxaa = withFxaa;
+    this.composer.addPass(this.hdrPass, idx);
+  }
+
   public async precompile(): Promise<void> {
     if (this.disposed || this.isSoftwareGl) return;
+    const savedCull: Array<{ obj: THREE.Object3D; culled: boolean }> = [];
+    this.scene.traverse((obj) => {
+      savedCull.push({ obj, culled: obj.frustumCulled });
+      obj.frustumCulled = false;
+    });
     try {
+      this.renderer.compile(this.scene, this.cam);
       await this.renderer.compileAsync(this.scene, this.cam);
     } catch {
       // Safe fallback when KHR_parallel_shader_compile is unavailable
+    } finally {
+      for (let i = 0; i < savedCull.length; i++) {
+        savedCull[i].obj.frustumCulled = savedCull[i].culled;
+      }
     }
   }
 
@@ -1093,14 +1121,16 @@ export class FishingEngine {
             }
           }
 
-          // Procedural volumetric-feeling FBM cloud deck tinted by sun/sunset/moon
-          if (dir.y > 0.015) {
+          // Procedural volumetric-feeling dual-layer FBM cloud deck inside the seamless Sky Dome
+          if (dir.y > 0.012) {
             vec2 cloudUv = dir.xz / (dir.y + 0.16) * 1.45 + vec2(uTime * 0.014 * uWindDir, uTime * 0.005);
-            float n = fbmCloud(cloudUv);
-            float cov = mix(0.49, 0.32, overcast);
-            float cloudAlpha = smoothstep(cov, cov + 0.28, n) * smoothstep(0.015, 0.16, dir.y) * mix(0.68, 0.88, overcast);
-            float rimShade = smoothstep(cov, cov + 0.35, n + sd * 0.22);
-            vec3 cShade = mix(cloudColor, cloudLitColor, clamp(rimShade * 0.75 + pow(sd, 5.0) * 0.45, 0.0, 1.0));
+            float nMain = fbmCloud(cloudUv);
+            float nHigh = fbmCloud(cloudUv * 0.62 - vec2(uTime * 0.006 * uWindDir, uTime * 0.003) + vec2(3.7, 1.9));
+            float n = nMain * 0.72 + nHigh * 0.34;
+            float cov = mix(0.50, 0.33, overcast);
+            float cloudAlpha = smoothstep(cov, cov + 0.27, n) * smoothstep(0.012, 0.17, dir.y) * mix(0.72, 0.90, overcast);
+            float rimShade = smoothstep(cov, cov + 0.36, n + sd * 0.24);
+            vec3 cShade = mix(cloudColor, cloudLitColor, clamp(rimShade * 0.78 + pow(sd, 5.0) * 0.45, 0.0, 1.0));
             sky = mix(sky, cShade, cloudAlpha);
           }
 
@@ -1149,44 +1179,6 @@ export class FishingEngine {
     this.rainbowArc.position.set(10, -2, -135);
     this.rainbowArc.visible = false;
     this.scene.add(this.rainbowArc);
-
-    const cloudTex = makeCloudTexture();
-    this.cloudMat = new THREE.SpriteMaterial({
-      map: cloudTex,
-      color: 0xe6edf5,
-      transparent: true,
-      opacity: 0.36,
-      depthWrite: false,
-      fog: true,
-    });
-    this.cloudMat.precision = 'highp';
-    this.cloudMat.onBeforeCompile = (shader) => {
-      shader.vertexShader =
-        `varying vec2 vCloudUv;\n` +
-        shader.vertexShader.replace(
-          '#include <uv_vertex>',
-          `#include <uv_vertex>\nvCloudUv = uv;`
-        );
-      shader.fragmentShader =
-        `precision highp float;\nvarying vec2 vCloudUv;\n` +
-        shader.fragmentShader.replace(
-          '#include <map_fragment>',
-          `#include <map_fragment>
-          float cloudEdgeDist = length((vCloudUv - 0.5) * vec2(2.0, 2.08));
-          float cloudRadialFade = 1.0 - smoothstep(0.42, 0.94, cloudEdgeDist);
-          diffuseColor.a *= cloudRadialFade * cloudRadialFade;
-          if (diffuseColor.a < 0.004) discard;`
-        );
-    };
-    this.cloudMat.customProgramCacheKey = () => 'cloud-radial-highp-v1';
-    for (let i = 0; i < 12; i++) {
-      const sp = new THREE.Sprite(this.cloudMat);
-      const scaleW = 46 + Math.random() * 44;
-      sp.scale.set(scaleW, scaleW * 0.44, 1);
-      sp.position.set((Math.random() - 0.5) * 320, 48 + Math.random() * 28, -110 - Math.random() * 140);
-      this.scene.add(sp);
-      this.clouds.push({ s: sp, spd: 0.9 + Math.random() * 1.2 });
-    }
 
     this.sunM = new THREE.Mesh(
       new THREE.SphereGeometry(9.5, 16, 12),
@@ -2673,7 +2665,7 @@ export class FishingEngine {
     );
 
     // Moss-flecked coastal boulders along side banks, pier approach & far shore
-    createInst(buildRockGeometry(0.58, 2), this.rockMat, 30, (o, i) => {
+    this.smallRockIM = createInst(buildRockGeometry(0.58, 2), this.rockMat, 30, (o, i) => {
       const s = i % 2 ? 1 : -1;
       if (i < 18) {
         o.position.set(s * (8.6 + Math.random() * 14), -0.04, 1.8 - Math.random() * 15);
@@ -3325,6 +3317,9 @@ export class FishingEngine {
   private effectiveAaMode(): 'off' | 'fxaa' | 'smaa' {
     const aa = this.save.gfx.aa;
     if (aa === 'smaa' && this.autoDowngradeLevel >= 3) return 'off';
+    if (this.isMobile && (this.save.gfxQuality ?? 'medium') === 'ultra' && aa === 'smaa') {
+      return 'fxaa';
+    }
     return aa;
   }
 
@@ -3346,8 +3341,8 @@ export class FishingEngine {
 
   /**
    * Pixel ratio from Render Scale.
-   * On mobile: Medium/Low stay at <=1.0x for battery/smoothness, High allows 1.4x, Ultra allows 1.5x–1.6x,
-   * and Max/Custom unlock up to 2.0x when the user raises the Render Scale slider manually.
+   * On mobile: Low/Medium <= 1.0x, High <= 1.4x, Ultra stays locked at crisp 1.15x–1.2x for stable 60 FPS,
+   * and Max/Custom allow up to 2.0x when manually adjusted.
    */
   private computePixelRatio(): number {
     if (this.isSoftwareGl) return 1;
@@ -3358,7 +3353,10 @@ export class FishingEngine {
       if (q === 'low' || q === 'medium') {
         return Math.min(1.0, Math.max(0.5, Math.min(dpr, 1.0) * scale));
       }
-      const cap = q === 'high' ? 1.4 : q === 'ultra' ? 1.6 : 2.0;
+      if (q === 'ultra') {
+        return Math.min(1.2, Math.max(1.15, Math.min(dpr, 1.2) * Math.min(1.05, scale)));
+      }
+      const cap = q === 'high' ? 1.4 : 2.0;
       const baseDpr = q === 'max' || q === 'custom' ? Math.min(dpr, 1.4) : Math.min(dpr, 1.25);
       return Math.min(cap, Math.max(0.5, baseDpr * scale));
     }
@@ -3376,7 +3374,7 @@ export class FishingEngine {
     );
   }
 
-  /** Mirror pass for the water. Hides the rod, aim ring, grass and tiny particles while it renders. */
+  /** Mirror pass for the water. Hides the rod, aim ring, grass, shore rocks and particles while it renders. */
   private renderWaterReflection(force: boolean) {
     if (!this.planarReflectionActive()) return;
     if (!this.reflectionHide) {
@@ -3386,31 +3384,50 @@ export class FishingEngine {
         this.iceHoleGrp,
         this.aimRing,
         this.grassIM,
+        this.smallRockIM,
         this.flies,
         this.dustMotes,
         this.rainPoints,
         this.snowPoints,
         this.seasonPetals,
+        this.bubblePoints,
       ].filter(Boolean) as THREE.Object3D[];
     }
-    this.water.updateReflection(this.renderer, this.scene, this.cam, this.reflectionHide, force);
+    const isCameraRotating =
+      !force &&
+      (this.camRotatingTimer > 0 ||
+        Math.abs(this.targetYaw - this.yaw) > 0.0015 ||
+        Math.abs(this.targetPlayerPitch - this.playerPitch) > 0.0015);
+    this.water.updateReflection(this.renderer, this.scene, this.cam, this.reflectionHide, force, isCameraRotating);
   }
 
   private syncN8aoSettings(inRoom: boolean) {
     if (!this.n8aoPass) return;
     const g = this.save.gfx;
+    const q = this.save.gfxQuality ?? 'medium';
     const on = this.isComposerActive() && this.isN8aoActive();
     this.n8aoPass.enabled = on;
     if (!on) return;
     const cfg = this.n8aoPass.configuration;
-    // setQualityMode resets samples/denoise, so the explicit values go after it
-    this.n8aoPass.setQualityMode(g.ao === 'high' ? 'Medium' : 'Low');
-    cfg.halfRes = true; // AO at half resolution (depth-aware upsampling) — big win on mobile GPUs
-    cfg.gammaCorrection = false;
-    cfg.aoSamples = g.ao === 'high' ? 16 : 8;
-    cfg.denoiseSamples = g.ao === 'high' ? 12 : 8;
-    cfg.denoiseRadius = 4;
-    cfg.denoiseIterations = g.ao === 'high' ? 2 : 1;
+    if (this.isMobile && q === 'ultra') {
+      // Mobile Ultra: ultra-lean half-res N8AO (~1–1.5 ms on mobile tile GPUs)
+      this.n8aoPass.setQualityMode('Low');
+      cfg.halfRes = true;
+      cfg.gammaCorrection = false;
+      cfg.aoSamples = 6;
+      cfg.denoiseSamples = 2;
+      cfg.denoiseRadius = 4;
+      cfg.denoiseIterations = 1;
+    } else {
+      // setQualityMode resets samples/denoise, so the explicit values go after it
+      this.n8aoPass.setQualityMode(g.ao === 'high' ? 'Medium' : 'Low');
+      cfg.halfRes = true; // AO at half resolution (depth-aware upsampling) — big win on mobile GPUs
+      cfg.gammaCorrection = false;
+      cfg.aoSamples = g.ao === 'high' ? 16 : 8;
+      cfg.denoiseSamples = g.ao === 'high' ? 12 : 8;
+      cfg.denoiseRadius = 4;
+      cfg.denoiseIterations = g.ao === 'high' ? 2 : 1;
+    }
     cfg.aoRadius = inRoom ? 0.65 : 0.75;
     cfg.distanceFalloff = 1.0;
     cfg.intensity = g.aoIntensity;
@@ -3471,11 +3488,9 @@ export class FishingEngine {
       this.vignetteEffect.darkness = inRoom ? 0.14 : profile.vignetteOpacity;
     }
     const aaMode = this.effectiveAaMode();
+    this.rebuildHdrPassIfNeeded(composerActive && aaMode === 'fxaa');
     if (this.smaaPass) {
       this.smaaPass.enabled = composerActive && aaMode === 'smaa';
-    }
-    if (this.fxaaPass) {
-      this.fxaaPass.enabled = composerActive && aaMode === 'fxaa';
     }
     if (this.exposureEffect) {
       this.exposureEffect.exposureUniform.value = gfx.exposure;
@@ -4069,7 +4084,10 @@ export class FishingEngine {
     document.body.dataset.state = 'playing';
     this.playerPos.set(0, 0.82, 3.2);
     this.yaw = 0;
+    this.targetYaw = 0;
     this.playerPitch = -0.12;
+    this.targetPlayerPitch = -0.12;
+    this.camRotatingTimer = 0;
     this.isOnPier = true;
     this.cam3rdSmooth.set(0, 2.85, 6.35);
     this.cam.position.set(0, 2.34, 3.2);
@@ -4087,20 +4105,23 @@ export class FishingEngine {
       return;
     }
     if (this.inShop) {
-      this.shopYaw -= deltaX * 0.0042;
-      this.shopPitch = Math.max(-0.55, Math.min(0.45, this.shopPitch - deltaY * 0.0032));
+      this.targetShopYaw -= deltaX * 0.0042;
+      this.targetShopPitch = Math.max(-0.55, Math.min(0.45, this.targetShopPitch - deltaY * 0.0032));
       return;
     }
     if (this.inHouse) {
-      this.houseYaw -= deltaX * 0.0042;
-      this.housePitch = Math.max(-0.55, Math.min(0.45, this.housePitch - deltaY * 0.0032));
+      this.targetHouseYaw -= deltaX * 0.0042;
+      this.targetHousePitch = Math.max(-0.55, Math.min(0.45, this.targetHousePitch - deltaY * 0.0032));
       return;
     }
     if (this.screen === 'playing' && this.phase === 'fight') {
       this.rodLean = Math.max(-1, Math.min(1, this.rodLean + deltaX * 0.012));
     } else if (this.screen === 'playing') {
-      this.yaw -= deltaX * 0.0042;
-      this.playerPitch = Math.max(-0.62, Math.min(0.48, this.playerPitch - deltaY * 0.0032));
+      this.targetYaw -= deltaX * 0.0042;
+      this.targetPlayerPitch = Math.max(-0.62, Math.min(0.48, this.targetPlayerPitch - deltaY * 0.0032));
+      if (Math.abs(deltaX) > 0.1 || Math.abs(deltaY) > 0.1) {
+        this.camRotatingTimer = 0.18;
+      }
     }
   }
 
@@ -4467,7 +4488,9 @@ export class FishingEngine {
     this.inShop = true;
     this.shopPos.set(0, 0, 4.7);
     this.shopYaw = 0;
+    this.targetShopYaw = 0;
     this.shopPitch = -0.04;
+    this.targetShopPitch = -0.04;
     this.cam3rdSmooth.set(this.shopEnv.originX + 0.45, 2.08, 6.8);
     this.phase = 'shop';
     this.rodRig.pivot.visible = false;
@@ -4537,7 +4560,9 @@ export class FishingEngine {
     this.inHouse = true;
     this.housePos.set(0, 0, 3.35);
     this.houseYaw = 0;
+    this.targetHouseYaw = 0;
     this.housePitch = -0.04;
+    this.targetHousePitch = -0.04;
     this.cam3rdSmooth.set(this.houseEnv.originX + 0.48, 2.08, 5.35);
     this.phase = 'house';
     this.rodRig.pivot.visible = false;
@@ -5419,6 +5444,9 @@ export class FishingEngine {
     }
 
     if (this.inShop) {
+      const rotDamp = 1 - Math.exp(-24 * dt);
+      this.shopYaw += (this.targetShopYaw - this.shopYaw) * rotDamp;
+      this.shopPitch += (this.targetShopPitch - this.shopPitch) * rotDamp;
       this.shopEnv.update(dt, this.t, this.save.season);
       const speed = this.moveSprint ? 4.3 : 2.55;
       const hasInput = Math.abs(this.moveX) > 0.02 || Math.abs(this.moveY) > 0.02;
@@ -5498,6 +5526,9 @@ export class FishingEngine {
     }
 
     if (this.inHouse) {
+      const rotDamp = 1 - Math.exp(-24 * dt);
+      this.houseYaw += (this.targetHouseYaw - this.houseYaw) * rotDamp;
+      this.housePitch += (this.targetHousePitch - this.housePitch) * rotDamp;
       this.houseEnv.update(dt, this.t, this.save.season);
       const speed = this.moveSprint ? 4.4 : 2.5;
       const hasInput = Math.abs(this.moveX) > 0.02 || Math.abs(this.moveY) > 0.02;
@@ -5987,14 +6018,6 @@ export class FishingEngine {
       (this.shootStar.material as THREE.MeshBasicMaterial).opacity = 0;
     }
 
-    this.cloudMat.color.copy(this._cSkyHorizon).lerp(this._c2.setHex(night > 0.4 ? 0x2a3b55 : 0xdfe8f0), 0.55);
-    this.cloudMat.opacity = storm ? 0.52 : 0.34;
-    for (const cl of this.clouds) {
-      cl.s.position.x += (cl.spd + this.wind * 3) * this.windDir * dt;
-      if (cl.s.position.x > 160) cl.s.position.x = -160;
-      if (cl.s.position.x < -160) cl.s.position.x = 160;
-    }
-
     this.causticsTex.offset.x += dt * 0.04;
     this.causticsTex.offset.y += dt * 0.03;
     (this.causticsPlane.material as THREE.MeshBasicMaterial).opacity =
@@ -6327,6 +6350,14 @@ export class FishingEngine {
       this.playerRig.group.visible = false;
       this.nearInteractable = null;
       return;
+    }
+
+    // Smooth exponential camera rotation damping to eliminate pointer/touch micro-stutter
+    const rotDamp = 1 - Math.exp(-24 * dt);
+    this.yaw += (this.targetYaw - this.yaw) * rotDamp;
+    this.playerPitch += (this.targetPlayerPitch - this.playerPitch) * rotDamp;
+    if (this.camRotatingTimer > 0) {
+      this.camRotatingTimer = Math.max(0, this.camRotatingTimer - dt);
     }
 
     // Outdoor free-roaming on pier, shoreline boardwalk & shore swimming/diving (enabled in idle phase)
@@ -7099,6 +7130,7 @@ export class FishingEngine {
     this.dynamicEnvTex = null;
     this.roomEnvTex.dispose();
     this.pmremGen.dispose();
+    if (!this.hdrHasFxaa) this.fxaaEffect?.dispose();
     this.n8aoPass?.dispose();
     this.composer?.dispose();
     this.renderer.dispose();
