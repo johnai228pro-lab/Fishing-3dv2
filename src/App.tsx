@@ -414,6 +414,7 @@ export default function App() {
           onSelectGfxQuality={(q) => engineRef.current?.setGraphicsQuality(q)}
           onToggleGodRays={() => engineRef.current?.toggleGodRays()}
           onChangeGfx={(patch) => engineRef.current?.setGraphicsSettings(patch)}
+          onChangeFpsLimit={(limit) => engineRef.current?.setFpsLimit(limit)}
           onSelectControlMode={(m) => engineRef.current?.setControlMode(m)}
           onToggleCamera={() => engineRef.current?.toggleCameraView()}
           onClose={() => setActiveModal(null)}
