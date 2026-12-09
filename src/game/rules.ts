@@ -233,7 +233,7 @@ export function getQualityProfile(quality: GfxQuality, ptEnabled = false): Quali
     return {
       textureSize: 512,
       shadowMapSize: 2048,
-      pixelRatioCap: 1.75,
+      pixelRatioCap: 1.2,
       waterDetail: 0.85,
       reflectionMaxRes: 1024,
       reflectionScale: 0.9,
@@ -271,7 +271,7 @@ export function getQualityProfile(quality: GfxQuality, ptEnabled = false): Quali
     return {
       textureSize: 2048,
       shadowMapSize: 4096,
-      pixelRatioCap: 2.5,
+      pixelRatioCap: 1.2,
       waterDetail: 1.0,
       reflectionMaxRes: 2048,
       reflectionScale: 1.0,
@@ -290,7 +290,7 @@ export function getQualityProfile(quality: GfxQuality, ptEnabled = false): Quali
     return {
       textureSize: 1024,
       shadowMapSize: ptEnabled ? 4096 : 2048,
-      pixelRatioCap: 2.0,
+      pixelRatioCap: 1.2,
       waterDetail: 1.0,
       reflectionMaxRes: 1536,
       reflectionScale: 1.0,
@@ -308,7 +308,7 @@ export function getQualityProfile(quality: GfxQuality, ptEnabled = false): Quali
   return {
     textureSize: 512,
     shadowMapSize: 2048,
-    pixelRatioCap: 1.5,
+    pixelRatioCap: 1.2,
     waterDetail: 0.72,
     reflectionMaxRes: 1024,
     reflectionScale: 0.85,
@@ -1111,7 +1111,7 @@ export function sanitizeGfxSettings(raw: unknown, fallback: GfxSettings): GfxSet
       ? r.reflectionRes
       : fallback.reflectionRes;
   return {
-    renderScale: clampNum(r.renderScale, 0.7, 1.75, fallback.renderScale),
+    renderScale: clampNum(r.renderScale, 0.7, 1.2, fallback.renderScale),
     shadows: pick(r.shadows, ['off', 'low', 'medium', 'high'] as const, fallback.shadows),
     waterReflections: pick(r.waterReflections, ['basic', 'sky', 'planar'] as const, fallback.waterReflections),
     reflectionRes: res,
@@ -1123,6 +1123,7 @@ export function sanitizeGfxSettings(raw: unknown, fallback: GfxSettings): GfxSet
     grading: pick(r.grading, ['natural', 'warm', 'nordic', 'summer', 'vintage'] as const, fallback.grading),
     exposure: clampNum(r.exposure, 0.6, 1.5, fallback.exposure),
     saturation: clampNum(r.saturation, 0.5, 1.5, fallback.saturation),
+    sharpness: clampNum(r.sharpness, 0, 1, fallback.sharpness),
   };
 }
 

@@ -359,7 +359,7 @@ test('graphics settings are clamped, validated and mapped from presets', () => {
     { renderScale: 99, bloom: -3, vegetation: 0, aoIntensity: 7, aa: 'msaa', shadows: 'huge', reflectionRes: 999 },
     base
   );
-  assert.equal(dirty.renderScale, 1.75);
+  assert.equal(dirty.renderScale, 1.2); // Render Scale is capped at 1.2x since V7.2
   assert.equal(dirty.bloom, 0);
   assert.equal(dirty.vegetation, 0.2);
   assert.equal(dirty.aoIntensity, 1.5);

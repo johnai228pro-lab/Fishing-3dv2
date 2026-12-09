@@ -450,6 +450,7 @@ export const GFX_PRESETS: Record<'low' | 'medium' | 'high' | 'ultra' | 'max', Gf
     grading: 'natural',
     exposure: 1,
     saturation: 1,
+    sharpness: 0,
   },
   medium: {
     renderScale: 1.15,
@@ -464,9 +465,10 @@ export const GFX_PRESETS: Record<'low' | 'medium' | 'high' | 'ultra' | 'max', Gf
     grading: 'natural',
     exposure: 1,
     saturation: 1,
+    sharpness: 0.35,
   },
   high: {
-    renderScale: 1.25,
+    renderScale: 1.2,
     shadows: 'high',
     waterReflections: 'planar',
     reflectionRes: 320,
@@ -478,9 +480,10 @@ export const GFX_PRESETS: Record<'low' | 'medium' | 'high' | 'ultra' | 'max', Gf
     grading: 'natural',
     exposure: 1,
     saturation: 1,
+    sharpness: 0.4,
   },
   ultra: {
-    renderScale: 1.5,
+    renderScale: 1.2,
     shadows: 'high',
     waterReflections: 'planar',
     reflectionRes: 512,
@@ -492,9 +495,10 @@ export const GFX_PRESETS: Record<'low' | 'medium' | 'high' | 'ultra' | 'max', Gf
     grading: 'natural',
     exposure: 1,
     saturation: 1,
+    sharpness: 0.45,
   },
   max: {
-    renderScale: 1.65,
+    renderScale: 1.2,
     shadows: 'high',
     waterReflections: 'planar',
     reflectionRes: 768,
@@ -506,6 +510,7 @@ export const GFX_PRESETS: Record<'low' | 'medium' | 'high' | 'ultra' | 'max', Gf
     grading: 'natural',
     exposure: 1,
     saturation: 1,
+    sharpness: 0.5,
   },
 };
 
@@ -526,6 +531,7 @@ export const MOBILE_BALANCED_GFX: GfxSettings = {
   grading: 'natural',
   exposure: 1,
   saturation: 1,
+  sharpness: 0,
 };
 
 export const DEFAULT_SAVE: SaveState = {

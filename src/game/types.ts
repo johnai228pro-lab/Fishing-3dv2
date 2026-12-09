@@ -46,6 +46,8 @@ export interface GfxSettings {
   exposure: number;
   /** saturation multiplier 0.5 – 1.5 */
   saturation: number;
+  /** image sharpening strength 0.0 – 1.0 (contrast-adaptive sharpen after anti-aliasing) */
+  sharpness: number;
 }
 
 export type ControlMode = 'auto' | 'mobile' | 'pc';
