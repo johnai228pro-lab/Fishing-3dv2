@@ -588,8 +588,8 @@ export function createHouseEnvironment(
     new THREE.MeshPhysicalMaterial({
       color: 0x4ee2ff,
       transparent: true,
-      opacity: isSoftwareGl ? 0.34 : 1.0,
-      transmission: isSoftwareGl ? 0 : 0.84,
+      opacity: 0.34, // cheap translucent glass: real transmission re-renders the whole scene
+      transmission: 0,
       ior: 1.5,
       thickness: 0.22,
       roughness: 0.05,
@@ -774,6 +774,13 @@ export function createHouseEnvironment(
     aquaGlowLight.intensity = houseActive && cachedState.items.trophyWall >= 2 ? 1.85 * ptMul : 0;
     ptSunFill.intensity = houseActive && ptBounce ? 2.45 : 0;
     ptSunBeam.visible = houseActive && ptBounce;
+    // Zero-intensity lights still cost shader time everywhere: hide every light that is off.
+    ceilingLight.visible = houseActive;
+    keyShadowSpot.visible = houseActive;
+    fireLight.visible = fireLight.intensity > 0;
+    pcGlowLight.visible = pcGlowLight.intensity > 0;
+    aquaGlowLight.visible = aquaGlowLight.intensity > 0;
+    ptSunFill.visible = ptSunFill.intensity > 0;
   }
 
   // Enable interior shadow casting/receiving on furniture (outer wall shell excluded from castShadow)

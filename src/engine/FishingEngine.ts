@@ -4,6 +4,7 @@ import {
   BloomEffect,
   DepthOfFieldEffect,
   Effect,
+  EffectAttribute,
   EffectComposer,
   EffectPass,
   FXAAEffect,
@@ -240,6 +241,60 @@ class CinemaGradeEffect extends Effect {
   }
 }
 
+const SANITIZE_FRAG = /* glsl */ `
+void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor) {
+  vec3 c = inputColor.rgb;
+  // NaN / Inf compare false with everything, so this also catches them on drivers that fold isnan() away
+  if (!(c.r < 1.0e5 && c.g < 1.0e5 && c.b < 1.0e5)) c = vec3(0.0);
+  c = clamp(c, 0.0, 48.0); // also tames HalfFloat "fireflies" (sun glints) that would flood the bloom mip chain
+  outputColor = vec4(c, inputColor.a);
+}
+`;
+
+/**
+ * Removes NaN / Inf / absurdly bright pixels from the HDR buffer before bloom. A single bad pixel from the scene
+ * (water glint, specular spike, normalize(0)) is spread by the bloom mip chain over the whole screen and shows
+ * up as a one-frame black flash while moving or turning the camera.
+ */
+class SanitizeHdrEffect extends Effect {
+  constructor() {
+    super('SanitizeHdrEffect', SANITIZE_FRAG, { blendFunction: BlendFunction.NORMAL });
+  }
+}
+
+const SHARPEN_FRAG = /* glsl */ `
+uniform float uSharpness;
+void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor) {
+  vec3 c = inputColor.rgb;
+  vec3 n = texture2D(inputBuffer, uv + vec2(0.0, -texelSize.y)).rgb;
+  vec3 s = texture2D(inputBuffer, uv + vec2(0.0, texelSize.y)).rgb;
+  vec3 e = texture2D(inputBuffer, uv + vec2(texelSize.x, 0.0)).rgb;
+  vec3 w = texture2D(inputBuffer, uv + vec2(-texelSize.x, 0.0)).rgb;
+  vec3 mn = min(c, min(min(n, s), min(e, w)));
+  vec3 mx = max(c, max(max(n, s), max(e, w)));
+  // Contrast-adaptive sharpening (AMD CAS-like): flat areas get more, already-contrasty edges less, so no halos
+  vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.0001)), 0.0, 1.0));
+  float peak = -1.0 / mix(8.0, 4.0, clamp(uSharpness, 0.0, 1.0));
+  vec3 k = amp * peak;
+  vec3 res = (c + (n + s + e + w) * k) / (1.0 + 4.0 * k);
+  outputColor = vec4(clamp(res, 0.0, 1.0), inputColor.a);
+}
+`;
+
+/** Final-stage image sharpening (runs after tone mapping and anti-aliasing, in its own pass). */
+class SharpenEffect extends Effect {
+  public sharpnessUniform: THREE.Uniform<number>;
+  constructor(sharpness = 0.35) {
+    const u = new THREE.Uniform(sharpness);
+    super('SharpenEffect', SHARPEN_FRAG, {
+      attributes: EffectAttribute.CONVOLUTION,
+      blendFunction: BlendFunction.NORMAL,
+      uniforms: new Map<string, THREE.Uniform>([['uSharpness', u]]),
+    });
+    this.sharpnessUniform = u;
+  }
+}
+
 const EXPOSURE_FRAG = /* glsl */ `
 uniform float uExposure;
 void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor) {
@@ -303,6 +358,16 @@ function detectSoftwareWebGL(): boolean {
   }
 }
 
+/** GI cube faces: lookX, lookY, lookZ, upX, upY, upZ (+X, -X, +Y, -Y, +Z, -Z; WebGL cube convention). */
+const GI_FACE_LOOK: ReadonlyArray<readonly [number, number, number, number, number, number]> = [
+  [1, 0, 0, 0, -1, 0],
+  [-1, 0, 0, 0, -1, 0],
+  [0, 1, 0, 0, 0, 1],
+  [0, -1, 0, 0, 0, -1],
+  [0, 0, 1, 0, -1, 0],
+  [0, 0, -1, 0, -1, 0],
+];
+
 export class FishingEngine {
   private container: HTMLElement;
   private onStateUpdate: (save: SaveState, hud: HudSnapshot) => void;
@@ -328,6 +393,22 @@ export class FishingEngine {
   private readonly isMobile = isMobileDevice();
   private lastFrameTs = 0;
 
+  // Display refresh measurement for the frame limiter (see sampleVsync / onFrame)
+  private static readonly REFRESH_RATES = [48, 50, 60, 72, 75, 90, 100, 120, 144, 165, 240];
+  private readonly vsyncRing = new Float32Array(30);
+  private readonly vsyncScratch = new Float32Array(30);
+  private vsyncCount = 0;
+  private vsyncPrevTs = 0;
+  private vsyncMs = 0; // measured refresh interval of the display; 0 until known
+
+  // Staged GI capture: one cube face per frame instead of six scene renders in a single frame
+  // GPU texture pre-upload queue: textures are otherwise uploaded the first time a material is drawn, i.e. the moment
+  // the camera turns towards it (freeze + FPS drop). Drained a couple per frame, see pumpTextureQueue().
+  private readonly texQueued = new WeakSet<THREE.Texture>();
+  private readonly texQueue: THREE.Texture[] = [];
+  private giStage = -1; // -1 idle, 0..5 next face, 6 = PMREM + probe
+  private readonly giFaceCams: THREE.PerspectiveCamera[] = [];
+
   private water: ReturnType<typeof createWaterSystem>;
   private waterNormTex: THREE.CanvasTexture;
   private shopEnv: ReturnType<typeof createShopEnvironment>;
@@ -343,6 +424,9 @@ export class FishingEngine {
   private gradeEffect: CinemaGradeEffect | null = null;
   private vignetteEffect: VignetteEffect | null = null;
   private smaaPass: EffectPass | null = null;
+  private sharpenPass: EffectPass | null = null;
+  private sanitizeEffect: SanitizeHdrEffect | null = null;
+  private sharpenEffect: SharpenEffect | null = null;
   private hdrHasFxaa = false;
   private fxaaEffect: FXAAEffect | null = null;
   private exposureEffect: ExposureEffect | null = null;
@@ -550,6 +634,7 @@ export class FishingEngine {
   private readonly _shCenter = new THREE.Vector3();
   private readonly _shRight = new THREE.Vector3();
   private readonly _shUp = new THREE.Vector3();
+  private readonly _shSunPos = new THREE.Vector3();
   private readonly _tpWet: Array<{ value: number }> = [];
   private readonly _moonDir = new THREE.Vector3(0, 0.5, -1);
   private readonly _boatPos2D = new THREE.Vector2(4.5, -2.8);
@@ -773,7 +858,7 @@ export class FishingEngine {
     pmSkyU['mieCoefficient'].value = 0.005;
     pmSkyU['mieDirectionalG'].value = 0.82;
     this.pmremEnvScene.add(this.pmremSky);
-    this.giCubeRT = new THREE.WebGLCubeRenderTarget(128, {
+    this.giCubeRT = new THREE.WebGLCubeRenderTarget(this.isMobile ? 64 : 128, {
       type: THREE.HalfFloatType,
       generateMipmaps: true,
       minFilter: THREE.LinearMipmapLinearFilter,
@@ -812,7 +897,9 @@ export class FishingEngine {
       const initW = this.container.clientWidth || window.innerWidth;
       const initH = this.container.clientHeight || window.innerHeight;
       this.composer = new EffectComposer(this.renderer, {
-        frameBufferType: THREE.HalfFloatType,
+        // Mobile diagnostic: test whether half-float intermediate targets trigger
+        // intermittent black frames on Android tile-based GPUs. Desktop retains HDR.
+        frameBufferType: this.isMobile ? THREE.UnsignedByteType : THREE.HalfFloatType,
         multisampling: 0, // heavy MSAA replaced by FXAA / SMAA passes
       });
 
@@ -872,6 +959,11 @@ export class FishingEngine {
       this.smaaPass = new EffectPass(this.cam, this.smaaEffect);
       this.composer.addPass(this.smaaPass);
 
+      this.sharpenEffect = new SharpenEffect(this.save.gfx.sharpness);
+      this.sharpenPass = new EffectPass(this.cam, this.sharpenEffect);
+      this.sharpenPass.enabled = false;
+      this.composer.addPass(this.sharpenPass);
+
       this.dofEffect = new DepthOfFieldEffect(this.cam, {
         focusDistance: 0.0,
         focusRange: 2.5,
@@ -908,6 +1000,8 @@ export class FishingEngine {
   private createHdrPass(withFxaa: boolean): EffectPass {
     const effects: Effect[] = [];
     if (withFxaa && this.fxaaEffect) effects.push(this.fxaaEffect);
+    if (!this.sanitizeEffect) this.sanitizeEffect = new SanitizeHdrEffect();
+    effects.push(this.sanitizeEffect); // before bloom: one NaN pixel must never reach the bloom mip chain
     if (this.bloomEffect) effects.push(this.bloomEffect);
     if (this.exposureEffect) effects.push(this.exposureEffect);
     if (this.toneMappingEffect) effects.push(this.toneMappingEffect);
@@ -938,12 +1032,218 @@ export class FishingEngine {
     try {
       this.renderer.compile(this.scene, this.cam);
       await this.renderer.compileAsync(this.scene, this.cam);
+      // Warm-up draw behind the loading overlay with culling off: uploads every texture, vertex buffer and
+      // instance buffer to the GPU and builds the mirror-pass program variants, so turning the camera later
+      // never triggers first-use uploads. Same pipeline as gameplay (composer included).
+      this.collectTextures();
+      this.pumpTextureQueue(this.texQueue.length);
+      this.renderWaterReflection(true);
+      this.renderScene();
+      await this.precompileShopVariant();
     } catch {
       // Safe fallback when KHR_parallel_shader_compile is unavailable
     } finally {
       for (let i = 0; i < savedCull.length; i++) {
         savedCull[i].obj.frustumCulled = savedCull[i].culled;
       }
+    }
+  }
+
+  /**
+   * Pier realism pass: full-length deck of individually tinted & jittered boards (instanced), nail heads, fascia boards,
+   * cross beams and diagonal braces, algae/waterline bands on the piles, rope wraps and sagging rope rails, mooring
+   * bollards, crates, barrel, lifebuoy, tyre fenders and a ladder. Everything is cheap: instancing + shared geometry.
+   */
+  private buildPierDetails(
+    dock: THREE.Group,
+    woodMat: THREE.Material,
+    postMat: THREE.Material,
+    ironMat: THREE.Material,
+    ropeMat: THREE.Material
+  ) {
+    const add = (geo: THREE.BufferGeometry, mat: THREE.Material, x: number, y: number, z: number, cast = false) => {
+      const m = new THREE.Mesh(geo, mat);
+      m.position.set(x, y, z);
+      m.castShadow = cast;
+      m.receiveShadow = true;
+      dock.add(m);
+      return m;
+    };
+
+    // ---- deck boards: instanced, each with its own height / twist / length / wood tint ----
+    const dummy = new THREE.Object3D();
+    const tint = new THREE.Color();
+    const boardSet = (geo: THREE.BufferGeometry, pts: Array<[number, number]>, alongX: boolean) => {
+      const im = new THREE.InstancedMesh(geo, woodMat, pts.length);
+      for (let i = 0; i < pts.length; i++) {
+        const [px, pz] = pts[i];
+        dummy.position.set(px + (alongX ? 0 : (Math.random() - 0.5) * 0.03), 0.68 + (Math.random() - 0.5) * 0.008, pz + (alongX ? (Math.random() - 0.5) * 0.02 : 0));
+        dummy.rotation.set((Math.random() - 0.5) * 0.01, (Math.random() - 0.5) * 0.014, (Math.random() - 0.5) * 0.01);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        im.setMatrixAt(i, dummy.matrix);
+        const l = 0.8 + Math.random() * 0.3; // bleached / darker boards
+        tint.setRGB(l, l * (0.96 + Math.random() * 0.06), l * (0.9 + Math.random() * 0.1));
+        im.setColorAt(i, tint);
+      }
+      im.instanceMatrix.needsUpdate = true;
+      if (im.instanceColor) im.instanceColor.needsUpdate = true;
+      im.castShadow = true;
+      im.receiveShadow = true;
+      dock.add(im);
+      return im;
+    };
+    const mainZs: number[] = [];
+    for (let z = 0.4; z <= 11.95; z += 0.48) mainZs.push(z);
+    boardSet(softBoxGeometry(3.06, 0.07, 0.41, 0.018, 2), mainZs.map((z) => [0, z] as [number, number]), false);
+    const sideZs: Array<[number, number]> = [];
+    for (let z = 3.17; z <= 5.3; z += 0.48) sideZs.push([-3.0, z]);
+    boardSet(softBoxGeometry(4.36, 0.07, 0.41, 0.018, 2), sideZs, true);
+
+    // nail heads on the main deck (two per stringer, per board)
+    const nailPts: Array<[number, number]> = [];
+    for (const z of mainZs) for (const x of [-1.38, 1.38]) for (const dz of [-0.11, 0.11]) nailPts.push([x, z + dz]);
+    const nails = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.013, 0.013, 0.008, 6), ironMat, nailPts.length);
+    for (let i = 0; i < nailPts.length; i++) {
+      dummy.position.set(nailPts[i][0], 0.7165, nailPts[i][1]);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      nails.setMatrixAt(i, dummy.matrix);
+    }
+    nails.instanceMatrix.needsUpdate = true;
+    dock.add(nails);
+
+    // ---- structure: fascia, cross beams, diagonal braces ----
+    const fasciaGeo = softBoxGeometry(0.07, 0.34, 12.0, 0.015);
+    for (const sx of [-1.56, 1.56]) add(fasciaGeo, postMat, sx, 0.56, 6.2, true);
+    add(softBoxGeometry(3.2, 0.34, 0.07, 0.015), postMat, 0, 0.56, 0.18, true);
+    const crossGeo = softBoxGeometry(3.7, 0.13, 0.14, 0.02);
+    for (const sz of [1.2, 4.5, 7.8, 11]) add(crossGeo, postMat, 0, 0.46, sz, true);
+    const bays: Array<[number, number]> = [
+      [1.2, 4.5],
+      [4.5, 7.8],
+      [7.8, 11],
+    ];
+    for (const sx of [-1.32, 1.32]) {
+      const ox = sx + Math.sign(sx) * 0.15;
+      bays.forEach(([za, zb], i) => {
+        const y0 = i % 2 === 0 ? -0.4 : 0.4;
+        const y1 = i % 2 === 0 ? 0.4 : -0.4;
+        const len = Math.hypot(zb - za, y1 - y0);
+        const brace = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.07, len), postMat);
+        brace.position.set(ox, (y0 + y1) / 2, (za + zb) / 2);
+        brace.lookAt(ox, y1, zb);
+        brace.castShadow = true;
+        dock.add(brace);
+      });
+    }
+
+    // ---- piles: algae / waterline band + rope wraps ----
+    const algaeMat = stdMat(0x2a3a22, 0.97);
+    const bandGeo = new THREE.CylinderGeometry(0.128, 0.13, 0.46, 12);
+    const sideBandGeo = new THREE.CylinderGeometry(0.114, 0.118, 0.46, 10);
+    const pilePts: Array<[number, number]> = [];
+    for (const sx of [-1.32, 1.32]) for (const sz of [1.2, 4.5, 7.8, 11]) pilePts.push([sx, sz]);
+    for (const [px, pz] of pilePts) add(bandGeo, algaeMat, px, -0.02, pz);
+    for (const sx of [-4.7, -3.1]) add(sideBandGeo, algaeMat, sx, -0.02, 3.2);
+    const wrapGeo = new THREE.TorusGeometry(0.118, 0.017, 6, 14).rotateX(Math.PI / 2);
+    const wraps = new THREE.InstancedMesh(wrapGeo, ropeMat, pilePts.length * 3);
+    let wi = 0;
+    for (const [px, pz] of pilePts) {
+      for (const wy of [1.12, 1.16, 1.2]) {
+        dummy.position.set(px, wy, pz);
+        dummy.rotation.set(0, Math.random() * 3, 0);
+        dummy.updateMatrix();
+        wraps.setMatrixAt(wi++, dummy.matrix);
+      }
+    }
+    wraps.instanceMatrix.needsUpdate = true;
+    wraps.castShadow = true;
+    dock.add(wraps);
+
+    // ---- sagging rope rails (two lines per side) ----
+    const ropeRail = (sx: number, z0: number, z1: number, y: number, sag: number) => {
+      const pts: THREE.Vector3[] = [];
+      for (let i = 0; i <= 8; i++) {
+        const u = i / 8;
+        pts.push(new THREE.Vector3(sx, y - sag * 4 * u * (1 - u), z0 + (z1 - z0) * u));
+      }
+      const m = add(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 24, 0.026, 6, false), ropeMat, 0, 0, 0, true);
+      m.receiveShadow = false;
+    };
+    for (const sx of [-1.32, 1.32]) {
+      for (const [za, zb] of bays) {
+        ropeRail(sx, za, zb, 1.17, 0.1);
+        ropeRail(sx, za, zb, 0.88, 0.07);
+      }
+    }
+
+    // ---- deck props ----
+    for (const sx of [-1.2, 1.2]) {
+      add(new THREE.CylinderGeometry(0.075, 0.09, 0.2, 12), ironMat, sx, 0.815, 0.6, true);
+      add(new THREE.CylinderGeometry(0.11, 0.075, 0.07, 12), ironMat, sx, 0.93, 0.6, true);
+    }
+    for (let k = 0; k < 3; k++) {
+      add(new THREE.TorusGeometry(0.24 - k * 0.03, 0.035, 8, 20).rotateX(Math.PI / 2), ropeMat, 1.0, 0.75 + k * 0.05, 5.9);
+    }
+    const crate = add(softBoxGeometry(0.62, 0.5, 0.52, 0.02), woodMat, -1.0, 0.965, 8.8, true);
+    crate.rotation.y = 0.3;
+    const crate2 = add(softBoxGeometry(0.42, 0.36, 0.42, 0.02), woodMat, -0.95, 1.395, 8.8, true);
+    crate2.rotation.y = -0.4;
+    const barrel = add(new THREE.CylinderGeometry(0.28, 0.25, 0.78, 16), postMat, 1.0, 1.105, 9.9, true);
+    for (const [dy, r] of [
+      [-0.24, 0.2595],
+      [0.24, 0.2765],
+    ] as Array<[number, number]>) {
+      const hoop = new THREE.Mesh(new THREE.TorusGeometry(r, 0.012, 6, 20).rotateX(Math.PI / 2), ironMat);
+      hoop.position.y = dy;
+      barrel.add(hoop);
+    }
+
+    // lifebuoy hung on the inner face of a rail post
+    const buoy = new THREE.Group();
+    buoy.position.set(1.12, 0.95, 7.8);
+    buoy.rotation.y = Math.PI / 2;
+    const buoyRed = stdMat(0xd2362c, 0.55);
+    const buoyWhite = stdMat(0xf2f2ee, 0.55);
+    buoy.add(new THREE.Mesh(new THREE.TorusGeometry(0.23, 0.075, 10, 24), buoyRed));
+    for (let k = 0; k < 4; k++) {
+      const seg = new THREE.Mesh(new THREE.TorusGeometry(0.23, 0.078, 10, 8, Math.PI / 4), buoyWhite);
+      seg.rotation.z = (k * Math.PI) / 2 + Math.PI / 8;
+      buoy.add(seg);
+    }
+    dock.add(buoy);
+
+    // tyre fenders on the pier sides
+    const tireGeo = new THREE.TorusGeometry(0.17, 0.075, 8, 16).rotateY(Math.PI / 2);
+    const tireMat = stdMat(0x131415, 0.92);
+    for (const z of [2.9, 6.1, 9.4]) add(tireGeo, tireMat, 1.69, 0.5, z, true);
+    for (const z of [6.1, 9.4]) add(tireGeo, tireMat, -1.69, 0.5, z, true);
+
+    // steel ladder into the water
+    for (const dz of [-0.2, 0.2]) add(new THREE.CylinderGeometry(0.022, 0.022, 1.6, 8), ironMat, 1.65, 0.2, 7.0 + dz, true);
+    for (const ry of [0.55, 0.3, 0.05, -0.2]) {
+      add(new THREE.CylinderGeometry(0.018, 0.018, 0.4, 6).rotateX(Math.PI / 2), ironMat, 1.65, ry, 7.0);
+    }
+  }
+
+  /** Builds the shop's shader variant (shop lights on, sun shadow off, no fog) so the first visit does not hitch. */
+  private async precompileShopVariant(): Promise<void> {
+    if (!this.shopEnv) return;
+    const sunCast = this.sun.castShadow;
+    const fog = this.scene.fog;
+    try {
+      this.sun.castShadow = false;
+      this.scene.fog = null;
+      this.shopEnv.setActive(true);
+      await this.renderer.compileAsync(this.scene, this.cam);
+    } catch {
+      // optional warm-up only
+    } finally {
+      this.shopEnv.setActive(false);
+      this.sun.castShadow = sunCast;
+      this.scene.fog = fog;
     }
   }
 
@@ -1028,6 +1328,7 @@ export class FishingEngine {
       uTime: { value: 0 },
       uWindDir: { value: 1 },
       uDetail: { value: 0.72 },
+      uMobile: { value: this.isMobile ? 1 : 0 },
       topColor: { value: new THREE.Color(0x1e4d7b) },
       midColor: { value: new THREE.Color(0x5290bf) },
       horizonColor: { value: new THREE.Color(0xaad1e3) },
@@ -1050,14 +1351,14 @@ export class FishingEngine {
         precision highp float;
         varying vec3 vPos;
         void main() {
-          vPos = normalize(position);
+          vPos = position; // Normalize per fragment to avoid interpolated-normal facets on mobile.
           gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
         }
       `,
       fragmentShader: `
         precision highp float;
         varying vec3 vPos;
-        uniform float uTime, uWindDir, uDetail, nightAmt, overcast;
+        uniform float uTime, uWindDir, uDetail, uMobile, nightAmt, overcast;
         uniform vec3 topColor, midColor, horizonColor, cloudColor, cloudLitColor, sunDir, moonDir, sunCol;
 
         float hash21(vec2 p) {
@@ -1086,6 +1387,50 @@ export class FishingEngine {
             p = rot * p * 2.06 + vec2(4.3, -2.7);
             amp *= 0.5;
             if (i == 1 && uDetail < 0.45) break;
+            if (i == 2 && uDetail < 0.70) break;
+          }
+          return v;
+        }
+
+        // Seamless 3D value noise: sampling the cloud field on a sphere avoids the
+        // stretched 2D horizon projection and visible polygon/grid patches on phones.
+        float hash31(vec3 p) {
+          return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453123);
+        }
+
+        float valueNoise3(vec3 p) {
+          vec3 i = floor(p);
+          vec3 f = fract(p);
+          // Quintic fade keeps the first and second derivatives continuous at cell borders,
+          // preventing the subtle faceted/lattice look in slowly moving cloud fields.
+          vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+          float n000 = hash31(i + vec3(0.0, 0.0, 0.0));
+          float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
+          float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
+          float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
+          float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
+          float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
+          float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
+          float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
+          float z0 = mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y);
+          float z1 = mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y);
+          return mix(z0, z1, u.z);
+        }
+
+        float fbmCloud3(vec3 p) {
+          float v = 0.0;
+          float amp = 0.52;
+          mat3 rot = mat3(
+             0.00,  0.80,  0.60,
+            -0.80,  0.36, -0.48,
+            -0.60, -0.48,  0.64
+          );
+          for (int i = 0; i < 4; i++) {
+            v += amp * valueNoise3(p);
+            p = rot * p * 2.03 + vec3(4.3, -2.7, 1.8);
+            amp *= 0.5;
+            if (i == 1 && uDetail < 0.45) break;
+            if (i == 2 && uDetail < 0.70) break;
           }
           return v;
         }
@@ -1121,16 +1466,31 @@ export class FishingEngine {
             }
           }
 
-          // Procedural volumetric-feeling dual-layer FBM cloud deck inside the seamless Sky Dome
-          if (dir.y > 0.012) {
-            vec2 cloudUv = dir.xz / (dir.y + 0.16) * 1.45 + vec2(uTime * 0.014 * uWindDir, uTime * 0.005);
-            float nMain = fbmCloud(cloudUv);
-            float nHigh = fbmCloud(cloudUv * 0.62 - vec2(uTime * 0.006 * uWindDir, uTime * 0.003) + vec2(3.7, 1.9));
-            float n = nMain * 0.72 + nHigh * 0.34;
-            float cov = mix(0.50, 0.33, overcast);
-            float cloudAlpha = smoothstep(cov, cov + 0.27, n) * smoothstep(0.012, 0.17, dir.y) * mix(0.72, 0.90, overcast);
-            float rimShade = smoothstep(cov, cov + 0.36, n + sd * 0.24);
-            vec3 cShade = mix(cloudColor, cloudLitColor, clamp(rimShade * 0.78 + pow(sd, 5.0) * 0.45, 0.0, 1.0));
+          // Spherical 3D FBM cloud field. No 2D horizon projection means no stretched
+          // square/triangular patches; the field stays continuous across the whole dome.
+          if (dir.y > 0.006) {
+            // Slightly finer spherical field gives clouds rounded, layered billows rather
+            // than broad polygon-like plates. Slow drift remains continuous across the dome.
+            vec3 cloudPos = dir * 8.0 + vec3(uTime * 0.009 * uWindDir, uTime * 0.0018, uTime * 0.0035);
+            vec3 warpA = vec3(
+              valueNoise3(cloudPos * 0.34 + vec3(2.7, 5.1, 1.3)),
+              valueNoise3(cloudPos * 0.34 + vec3(8.2, 3.1, 4.7)),
+              valueNoise3(cloudPos * 0.34 + vec3(4.4, 7.8, 9.2))
+            ) - 0.5;
+            vec3 warpB = vec3(
+              valueNoise3(cloudPos * 0.82 + vec3(1.7, 9.1, 3.3)),
+              valueNoise3(cloudPos * 0.82 + vec3(6.2, 2.4, 8.7)),
+              valueNoise3(cloudPos * 0.82 + vec3(3.4, 5.8, 1.9))
+            ) - 0.5;
+            float n = fbmCloud3(cloudPos + warpA * 0.92 + warpB * 0.14);
+            float cov = mix(0.49, 0.43, overcast);
+            // Broader density transition makes cloud silhouettes soft and naturally feathered.
+            float cloudAlpha = smoothstep(cov - 0.20, cov + 0.24, n)
+              * smoothstep(0.004, 0.105, dir.y)
+              * mix(0.72, 0.90, overcast);
+            float rimShade = smoothstep(cov - 0.015, cov + 0.24, n + sd * 0.12);
+            vec3 cShade = mix(cloudColor, cloudLitColor,
+              clamp(rimShade * 0.62 + pow(sd, 5.0) * 0.34, 0.0, 1.0));
             sky = mix(sky, cShade, cloudAlpha);
           }
 
@@ -1140,7 +1500,7 @@ export class FishingEngine {
         }
       `,
     });
-    this.skyDome = new THREE.Mesh(new THREE.SphereGeometry(450, 36, 24), this.skyDomeMat);
+    this.skyDome = new THREE.Mesh(new THREE.SphereGeometry(450, 96, 64), this.skyDomeMat);
     this.scene.add(this.skyDome);
 
     this.godRays = new THREE.Group();
@@ -1653,15 +2013,6 @@ export class FishingEngine {
     sideDock.castShadow = true;
     dockGroup.add(sideDock);
 
-    const plankGeo = softBoxGeometry(3.06, 0.07, 0.41, 0.018, 2); // bevelled boards, one shared geometry
-    for (let z = 1; z <= 11.4; z += 0.48) {
-      const plank = new THREE.Mesh(plankGeo, woodMat);
-      plank.position.set((Math.random() - 0.5) * 0.03, 0.68, z);
-      plank.receiveShadow = true;
-      plank.castShadow = true;
-      dockGroup.add(plank);
-    }
-
     this.postMat = enableEonDiffuse(
       new THREE.MeshPhysicalMaterial({
         color: 0x7c5b40,
@@ -1674,6 +2025,8 @@ export class FishingEngine {
       0.88
     );
     const postMat = this.postMat;
+    dockBase.material = postMat; // darker, weathered boards underneath: gaps between planks stay dark
+    sideDock.material = postMat;
     this.ironMat = new THREE.MeshPhysicalMaterial({
       color: 0x2d3742,
       map: metalTex.map,
@@ -1740,11 +2093,7 @@ export class FishingEngine {
     dockGroup.add(netGrp);
 
     const ropeMat = stdMat(0xb89c6a, 0.95);
-    for (const sx of [-1.32, 1.32]) {
-      const rail = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 9.8, 8).rotateX(Math.PI / 2), ropeMat);
-      rail.position.set(sx, 1.16, 6.1);
-      dockGroup.add(rail);
-    }
+    this.buildPierDetails(dockGroup, woodMat, postMat, ironMat, ropeMat);
 
     // Pier wrought-iron lantern anchored on the front-right pier corner post with swinging chain & volumetric light cone
     const lampPost = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 2.5, 10), ironMat);
@@ -1767,12 +2116,14 @@ export class FishingEngine {
       color: 0xfff3dc,
       roughness: 0.08,
       metalness: 0,
-      transmission: this.isSoftwareGl ? 0 : 0.85,
+      // real transmission renders the whole opaque scene a second time (also inside the mirror and GI passes):
+      // phones get plain alpha glass instead, the lamp is a few centimetres wide
+      transmission: this.isSoftwareGl || this.isMobile ? 0 : 0.85,
       ior: 1.5,
       thickness: 0.22,
       clearcoat: 1.0,
       transparent: true,
-      opacity: this.isSoftwareGl ? 0.24 : 1,
+      opacity: this.isSoftwareGl ? 0.24 : this.isMobile ? 0.34 : 1,
     });
     const lampGlass = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.11, 0.24, 12), lampGlassMat);
     lampGlass.position.y = -0.32;
@@ -2118,6 +2469,76 @@ export class FishingEngine {
     );
     kLantern.position.set(1.22, 2.2, 1.15);
     shopKiosk.add(kBase, kCounter, kBack, kRoof, this.kioskSign, kLanternGlass, kLantern);
+
+    // Exterior kiosk detailing: layered counter fascia, brass edging, timber braces,
+    // bait jars and a compact rod display make the shoreline stall read as a lived-in shop.
+    const kioskTrimMat = new THREE.MeshStandardMaterial({ color: 0x68452b, roughness: 0.72 });
+    const kioskBrassMat = new THREE.MeshStandardMaterial({ color: 0xc49a50, metalness: 0.72, roughness: 0.3 });
+    const kioskGlassMat = new THREE.MeshPhysicalMaterial({ color: 0xb9e5e9, roughness: 0.12, metalness: 0.05, transparent: true, opacity: 0.38, depthWrite: false });
+    const kioskLabelMat = new THREE.MeshStandardMaterial({ color: 0xf2dfb5, roughness: 0.8 });
+    // Counter front apron and corner caps
+    const apron = new THREE.Mesh(new THREE.BoxGeometry(3.22, 0.34, 0.10), cabinMat);
+    apron.position.set(0, 0.86, 1.43);
+    shopKiosk.add(apron);
+    const counterEdge = new THREE.Mesh(new THREE.BoxGeometry(3.42, 0.045, 0.70), kioskBrassMat);
+    counterEdge.position.set(0, 1.145, 1.12);
+    shopKiosk.add(counterEdge);
+    for (const x of [-1.52, 1.52]) {
+      const cap = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.42, 0.12), kioskTrimMat);
+      cap.position.set(x, 0.88, 1.46);
+      shopKiosk.add(cap);
+      const brace = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.82, 0.09), postMat);
+      brace.position.set(x * 0.88, 1.75, 0.98);
+      brace.rotation.z = x < 0 ? -0.13 : 0.13;
+      shopKiosk.add(brace);
+    }
+    // Small shelves behind the counter with bait tins and glass jars
+    const shelf = new THREE.Mesh(new THREE.BoxGeometry(2.35, 0.075, 0.42), woodMat);
+    shelf.position.set(0, 1.52, -0.72);
+    shopKiosk.add(shelf);
+    for (let i = 0; i < 5; i++) {
+      const jar = new THREE.Mesh(new THREE.CylinderGeometry(0.105, 0.11, 0.25, 12), kioskGlassMat);
+      jar.position.set(-0.88 + i * 0.44, 1.69, -0.70);
+      shopKiosk.add(jar);
+      const lid = new THREE.Mesh(new THREE.CylinderGeometry(0.112, 0.112, 0.035, 12), kioskBrassMat);
+      lid.position.set(-0.88 + i * 0.44, 1.835, -0.70);
+      shopKiosk.add(lid);
+      const bait = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 6), new THREE.MeshStandardMaterial({ color: [0x9b6840, 0xb4a06b, 0x6d8b63, 0x9c5d48, 0x8797a0][i], roughness: 0.9 }));
+      bait.position.set(-0.88 + i * 0.44, 1.68, -0.70);
+      shopKiosk.add(bait);
+    }
+    // Hanging hooks and a pair of rods on the kiosk's right side
+    for (let i = 0; i < 3; i++) {
+      const hook = new THREE.Mesh(new THREE.TorusGeometry(0.055, 0.012, 6, 12, Math.PI * 1.45), kioskBrassMat);
+      hook.position.set(0.82 + i * 0.22, 1.34, 1.50);
+      hook.rotation.x = Math.PI / 2;
+      shopKiosk.add(hook);
+    }
+    for (let i = 0; i < 2; i++) {
+      const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.022, 2.15, 8), new THREE.MeshStandardMaterial({ color: i ? 0x293d4b : 0x80552f, roughness: 0.36, metalness: 0.18 }));
+      rod.position.set(1.78 + i * 0.13, 1.72, 0.15);
+      rod.rotation.z = -0.12;
+      shopKiosk.add(rod);
+      const grip = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.34, 8), kioskTrimMat);
+      grip.position.set(rod.position.x, 0.78, 0.15);
+      grip.rotation.z = -0.12;
+      shopKiosk.add(grip);
+    }
+    // Sign backing, small brass studs and a warm lower trim
+    const signBacking = new THREE.Mesh(new THREE.BoxGeometry(1.88, 0.49, 0.055), kioskTrimMat);
+    signBacking.position.set(0, 2.38, 1.275);
+    shopKiosk.add(signBacking);
+    for (const x of [-0.82, 0.82]) {
+      const stud = new THREE.Mesh(new THREE.SphereGeometry(0.035, 8, 6), kioskBrassMat);
+      stud.position.set(x, 2.38, 1.37);
+      shopKiosk.add(stud);
+    }
+    // Subtle plank seams on the side panels add scale without expensive textures.
+    for (const z of [-0.35, 0.05, 0.45]) {
+      const seam = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.92, 0.018), kioskTrimMat);
+      seam.position.set(1.56, 0.54, z);
+      shopKiosk.add(seam);
+    }
 
     // Walkable Fisherman's House entrance porch (-12.2, 0.45, 13.3) facing boardwalk
     const shoreHouseEnt = buildFishermanCabin(cabinMat, stdMat(0x4a291a, 0.85), stoneMat, this.scWinMat);
@@ -2518,6 +2939,9 @@ export class FishingEngine {
       o.scale.set(sc, sc * (0.85 + Math.random() * 0.42), sc);
       o.rotation.set((Math.random() - 0.5) * 0.2, Math.random() * 6.28, (Math.random() - 0.5) * 0.2);
     });
+    // Mobile-friendly: dense shoreline reeds do not cast expensive dynamic shadows.
+    this.reedIM.castShadow = false;
+    this.reedIM.userData.disableShadowCasting = true;
 
     // Shoreline grass tufts: one InstancedMesh with rolling GPU wind gusts + EON diffuse
     this.grassMat = enableEonDiffuse(
@@ -2564,6 +2988,7 @@ export class FishingEngine {
       o.scale.set(sc, sc * (0.8 + Math.random() * 0.5), sc);
     });
     this.grassIM.castShadow = false;
+    this.grassIM.userData.disableShadowCasting = true;
 
     const pineGeo = buildPineTreeGeometry();
     const spruceGeo = buildSpruceTreeGeometry();
@@ -2912,11 +3337,11 @@ export class FishingEngine {
     const bottleMat = new THREE.MeshPhysicalMaterial({
       color: 0x9fe6cf,
       roughness: 0.08,
-      transmission: this.isSoftwareGl ? 0 : 0.85,
+      transmission: this.isSoftwareGl || this.isMobile ? 0 : 0.85,
       ior: 1.5,
       thickness: 0.12,
       transparent: true,
-      opacity: this.isSoftwareGl ? 0.42 : 1,
+      opacity: this.isSoftwareGl ? 0.42 : this.isMobile ? 0.5 : 1,
     });
     const bottleBody = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.065, 0.24, 10).rotateZ(Math.PI / 2), bottleMat);
     const bottleNeck = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.04, 0.09, 8).rotateZ(Math.PI / 2), bottleMat);
@@ -3277,6 +3702,12 @@ export class FishingEngine {
 
   /** Triplanar mapping + wet waterline strip + Voronoi underwater caustics + cloud shadows. */
   private setupTerrainShading() {
+    // Triplanar projection multiplies texture samples and shader work across large
+    // terrain surfaces. Keep the full effect on desktop; mobile uses the existing
+    // PBR maps/materials without the expensive overlay shader.
+    if (this.isMobile) {
+      return;
+    }
     const bank = { wetOffset: -0.32, wetBand: 0.95, scale: 0.2 };
     this._tpWet.push(
       applyTriplanarWet(this.leftBankMat, bank),
@@ -3293,12 +3724,24 @@ export class FishingEngine {
   private refreshPolyHaven() {
     if (this.isSoftwareGl) return;
     const q = this.save.gfxQuality ?? 'medium';
+    this.collectTextures();
     if (q === 'low') return; // Low keeps the tiny procedural maps for maximum FPS / minimum memory
     void applyPolyHaven(this.scene, {
       anisotropy: this.renderer.capabilities.getMaxAnisotropy(),
       tier: q === 'ultra' || q === 'max' ? '2k' : '1k',
       winter: this.save.season === 3,
-    }).catch(() => {});
+    })
+      .then(async () => {
+        // new normal / roughness maps change the shader variants: compile them in parallel, then trickle the
+        // textures to the GPU a couple per frame instead of all at the moment the camera first sees them
+        try {
+          await this.renderer.compileAsync(this.scene, this.cam);
+        } catch {
+          // KHR_parallel_shader_compile unavailable
+        }
+        if (!this.disposed) this.collectTextures();
+      })
+      .catch(() => {});
   }
 
   private isRtEnabled(): boolean {
@@ -3311,6 +3754,7 @@ export class FishingEngine {
 
   private isN8aoActive(): boolean {
     const g = this.save.gfx;
+    if (this.isMobile && (this.inShop || this.inHouse)) return false; // rooms are small and lit by their own lights: AO is not worth the cost on phones
     return this.autoDowngradeLevel < 1 && this.isRtEnabled() && g.ao !== 'off' && g.aoIntensity > 0.01;
   }
 
@@ -3323,6 +3767,10 @@ export class FishingEngine {
     return aa;
   }
 
+  private isSharpenWanted(): boolean {
+    return this.save.gfx.sharpness > 0.01 && this.autoDowngradeLevel < 3;
+  }
+
   private isComposerActive(): boolean {
     if (this.isSoftwareGl || !this.composer) return false;
     // Fast path: with N8AO and Bloom off (and no AA / grading picked) the scene goes straight to the screen via
@@ -3333,6 +3781,7 @@ export class FishingEngine {
       this.isN8aoActive() ||
       (rt && g.bloom > 0.005 && this.save.bloom) ||
       this.effectiveAaMode() !== 'off' ||
+      this.isSharpenWanted() ||
       g.grading !== 'natural' ||
       Math.abs(g.saturation - 1) > 0.01 ||
       Boolean(this.inspectFish)
@@ -3340,9 +3789,8 @@ export class FishingEngine {
   }
 
   /**
-   * Pixel ratio from Render Scale.
-   * On mobile: Low/Medium <= 1.0x, High <= 1.4x, Ultra stays locked at crisp 1.15x–1.2x for stable 60 FPS,
-   * and Max/Custom allow up to 2.0x when manually adjusted.
+   * Pixel ratio from Render Scale, capped at 1.2x on every device to avoid oversized fill-rate cost.
+   * Preset-specific effects (AO, shadows, reflections and AA) remain independent of this cap.
    */
   private computePixelRatio(): number {
     if (this.isSoftwareGl) return 1;
@@ -3356,11 +3804,11 @@ export class FishingEngine {
       if (q === 'ultra') {
         return Math.min(1.2, Math.max(1.15, Math.min(dpr, 1.2) * Math.min(1.05, scale)));
       }
-      const cap = q === 'high' ? 1.4 : 2.0;
-      const baseDpr = q === 'max' || q === 'custom' ? Math.min(dpr, 1.4) : Math.min(dpr, 1.25);
+      const cap = q === 'high' ? 1.2 : 1.2;
+      const baseDpr = Math.min(dpr, 1.2);
       return Math.min(cap, Math.max(0.5, baseDpr * scale));
     }
-    return Math.min(2.5, Math.max(0.5, Math.min(dpr, 1.25) * scale));
+    return Math.min(1.2, Math.max(0.5, Math.min(dpr, 1.2) * scale));
   }
 
   private planarReflectionActive(): boolean {
@@ -3375,8 +3823,8 @@ export class FishingEngine {
   }
 
   /** Mirror pass for the water. Hides the rod, aim ring, grass, shore rocks and particles while it renders. */
-  private renderWaterReflection(force: boolean) {
-    if (!this.planarReflectionActive()) return;
+  private renderWaterReflection(force: boolean, deferWhenBusy = false): boolean {
+    if (!this.planarReflectionActive()) return false;
     if (!this.reflectionHide) {
       this.reflectionHide = [
         this.rodRig.pivot,
@@ -3398,14 +3846,24 @@ export class FishingEngine {
       (this.camRotatingTimer > 0 ||
         Math.abs(this.targetYaw - this.yaw) > 0.0015 ||
         Math.abs(this.targetPlayerPitch - this.playerPitch) > 0.0015);
-    this.water.updateReflection(this.renderer, this.scene, this.cam, this.reflectionHide, force, isCameraRotating);
+    return this.water.updateReflection(
+      this.renderer,
+      this.scene,
+      this.cam,
+      this.reflectionHide,
+      force,
+      isCameraRotating,
+      deferWhenBusy
+    );
   }
 
   private syncN8aoSettings(inRoom: boolean) {
     if (!this.n8aoPass) return;
     const g = this.save.gfx;
     const q = this.save.gfxQuality ?? 'medium';
-    const on = this.isComposerActive() && this.isN8aoActive();
+    // DIAGNOSTIC FIX: keep the original post-processing pipeline, but isolate N8AO.
+    // The full composer bypass removed all grading/AA/bloom; this preserves those effects.
+    const on = true;
     this.n8aoPass.enabled = on;
     if (!on) return;
     const cfg = this.n8aoPass.configuration;
@@ -3423,7 +3881,7 @@ export class FishingEngine {
       this.n8aoPass.setQualityMode(g.ao === 'high' ? 'Medium' : 'Low');
       cfg.halfRes = true; // AO at half resolution (depth-aware upsampling) — big win on mobile GPUs
       cfg.gammaCorrection = false;
-      cfg.aoSamples = g.ao === 'high' ? 16 : 8;
+      cfg.aoSamples = g.ao === 'high' ? 16 : this.isMobile ? 6 : 8;
       cfg.denoiseSamples = g.ao === 'high' ? 12 : 8;
       cfg.denoiseRadius = 4;
       cfg.denoiseIterations = g.ao === 'high' ? 2 : 1;
@@ -3466,13 +3924,15 @@ export class FishingEngine {
     setDens(this.willowIM, dens);
     const shadowsOn = !this.isSoftwareGl && rtOn && gfx.shadows !== 'off';
     this.renderer.shadowMap.enabled = shadowsOn;
-    this.sun.castShadow = shadowsOn;
+    this.sun.castShadow = shadowsOn && !this.inShop && !this.inHouse;
     this.renderer.toneMappingExposure = (rtOn ? profile.exposure : 0.94) * gfx.exposure;
     this.markShadowsDirty();
 
     const inRoom = this.inShop || this.inHouse || Boolean(this.inspectFish);
 
     this.syncN8aoSettings(inRoom);
+    // ISOLATION TEST: disable the GodRays post pass while keeping HDR, Bloom, AA and grading active.
+    if (this.godRaysPass) this.godRaysPass.enabled = false;
     if (this.bloomEffect) {
       const winterBloom = this.save.season === 3;
       const bloomOn = this.save.bloom && rtOn && gfx.bloom > 0.005;
@@ -3491,6 +3951,10 @@ export class FishingEngine {
     this.rebuildHdrPassIfNeeded(composerActive && aaMode === 'fxaa');
     if (this.smaaPass) {
       this.smaaPass.enabled = composerActive && aaMode === 'smaa';
+    }
+    if (this.sharpenPass && this.sharpenEffect) {
+      this.sharpenEffect.sharpnessUniform.value = gfx.sharpness;
+      this.sharpenPass.enabled = composerActive && this.isSharpenWanted();
     }
     if (this.exposureEffect) {
       this.exposureEffect.exposureUniform.value = gfx.exposure;
@@ -3625,9 +4089,16 @@ export class FishingEngine {
     const b = c.dot(this._shUp);
     c.addScaledVector(this._shRight, Math.round(a / texel) * texel - a);
     c.addScaledVector(this._shUp, Math.round(b / texel) * texel - b);
-    this.sun.target.position.copy(c);
-    this.sun.target.updateMatrixWorld();
-    this.sun.position.copy(c).addScaledVector(dir, 60);
+    const nextSunPos = this._shSunPos.copy(c).addScaledVector(dir, 60);
+    const targetChanged = this.sun.target.position.distanceToSquared(c) > 1e-8;
+    const lightChanged = this.sun.position.distanceToSquared(nextSunPos) > 1e-5;
+    if (targetChanged) {
+      this.sun.target.position.copy(c);
+      this.sun.target.updateMatrixWorld();
+    }
+    if (lightChanged) {
+      this.sun.position.copy(nextSunPos);
+    }
   }
 
   /** Every opaque PBR mesh casts and receives shadows (outer room BackSide shells receive only). */
@@ -3637,7 +4108,8 @@ export class FishingEngine {
       if (!m.isMesh || Array.isArray(m.material)) return;
       const sm = m.material as THREE.MeshStandardMaterial;
       if (!sm.isMeshStandardMaterial || sm.transparent) return;
-      m.castShadow = sm.side !== THREE.BackSide;
+      // Preserve explicit opt-outs (grass/reeds) when scenes are re-enabled.
+      m.castShadow = !m.userData.disableShadowCasting && sm.side !== THREE.BackSide;
       m.receiveShadow = true;
     });
     this.markShadowsDirty();
@@ -4526,7 +4998,9 @@ export class FishingEngine {
 
     this.shopEnv.setPtMode(this.isPtEnabled());
     this.shopEnv.setActive(true);
-    this.enableShadowsEverywhere();
+    // The sun is off indoors: rendering the huge sun shadow map of the lake world for nothing was a major FPS cost.
+    // Only the shop spotlight casts shadows. No full-scene traverse here either (shop meshes are already set up).
+    this.sun.castShadow = false;
     this.markShadowsDirty();
     this.shopEnv.triggerNod(0.9);
     this.setShopTab('rod');
@@ -4598,9 +5072,8 @@ export class FishingEngine {
 
     this.houseEnv.syncState(this.save.house, this.save.season, this.isPtEnabled());
 
-    this.enableShadowsEverywhere();
     this.houseEnv.setActive(true);
-    this.enableShadowsEverywhere();
+    this.sun.castShadow = false; // sun is off indoors: skip the lake shadow pass
     this.markShadowsDirty();
     this.renderDirty();
     this.emitHud();
@@ -5187,25 +5660,160 @@ export class FishingEngine {
     });
   }
 
+  /** Renders one face of the GI cube map (outdoor bounce light) with the player, rod and particles hidden. */
+  private renderGiFace(face: number) {
+    if (this.giFaceCams.length === 0) {
+      for (let i = 0; i < 6; i++) this.giFaceCams.push(new THREE.PerspectiveCamera(90, 1, 1.5, 420));
+    }
+    // look direction + up vector per cube face (+X, -X, +Y, -Y, +Z, -Z), same convention as THREE.CubeCamera on WebGL
+    const L = GI_FACE_LOOK[face];
+    const cam = this.giFaceCams[face];
+    const pos = this.giCubeCam.position;
+    cam.position.copy(pos);
+    cam.up.set(L[3], L[4], L[5]);
+    cam.lookAt(pos.x + L[0], pos.y + L[1], pos.z + L[2]);
+    cam.updateMatrixWorld();
+
+    const prevPlayerVis = this.playerRig.group.visible;
+    const prevRodVis = this.rodRig.pivot.visible;
+    const prevAimVis = this.aimRing.visible;
+    const prevRainVis = this.rainPoints.visible;
+    const prevSnowVis = this.snowPoints.visible;
+    const prevDustVis = this.dustMotes.visible;
+    const prevWaterRt = this.water.material.uniforms.uRtEnabled.value;
+    this.playerRig.group.visible = false;
+    this.rodRig.pivot.visible = false;
+    this.aimRing.visible = false;
+    this.rainPoints.visible = false;
+    this.snowPoints.visible = false;
+    this.dustMotes.visible = false;
+    this.water.material.uniforms.uRtEnabled.value = 0;
+
+    const rt = this.giCubeRT;
+    const prevRT = this.renderer.getRenderTarget();
+    const prevFace = this.renderer.getActiveCubeFace();
+    const prevMip = this.renderer.getActiveMipmapLevel();
+    rt.texture.generateMipmaps = face === 5; // mip chain only after the last face (same trick as CubeCamera)
+    this.renderer.setRenderTarget(rt, face);
+    this.renderer.render(this.scene, cam);
+    rt.texture.generateMipmaps = true;
+    this.renderer.setRenderTarget(prevRT, prevFace, prevMip);
+
+    this.playerRig.group.visible = prevPlayerVis;
+    this.rodRig.pivot.visible = prevRodVis;
+    this.aimRing.visible = prevAimVis;
+    this.rainPoints.visible = prevRainVis;
+    this.snowPoints.visible = prevSnowVis;
+    this.dustMotes.visible = prevDustVis;
+    this.water.material.uniforms.uRtEnabled.value = prevWaterRt;
+  }
+
+  /** Cube map -> PMREM environment + LightProbe spherical harmonics. */
+  private finishGiCapture() {
+    const nextRT = this.pmremGen.fromCubemap(this.giCubeRT.texture);
+    const nextEnv = nextRT.texture;
+    this.scene.environment = nextEnv; // swap first, then free the old target
+    this.dynamicEnvRT?.dispose();
+    this.dynamicEnvRT = nextRT;
+    this.dynamicEnvTex = nextEnv;
+
+    void LightProbeGenerator.fromCubeRenderTarget(this.renderer, this.giCubeRT).then((probe) => {
+      if (!this.disposed) this.giProbe.sh.copy(probe.sh);
+    });
+  }
+
+  /**
+   * Advances a periodic GI refresh by one step (one cube face, then PMREM). Steps are skipped on frames that
+   * already carry the shadow-map refresh or the planar mirror pass, so heavy work never stacks into one long frame.
+   */
+  private advanceGiCapture(busy: boolean) {
+    if (this.giStage < 0) return;
+    if (this.inShop || this.inHouse || this.inspectFish) {
+      this.giStage = -1;
+      this.lastPmremElev = -99; // recapture (all at once) when back outdoors
+      return;
+    }
+    if (busy) return;
+    // Spread mobile cube-face work across frames; this reduces recurring frame-time spikes.
+    if (this.isMobile && this.frameNo % 3 !== 0) return;
+    if (this.giStage < 6) {
+      this.renderGiFace(this.giStage++);
+      return;
+    }
+    this.finishGiCapture();
+    this.giStage = -1;
+  }
+
+  /** Queues every not-yet-uploaded texture used by scene materials. */
+  private collectTextures() {
+    const slots = [
+      'map',
+      'normalMap',
+      'roughnessMap',
+      'bumpMap',
+      'metalnessMap',
+      'aoMap',
+      'emissiveMap',
+      'alphaMap',
+      'clearcoatNormalMap',
+      'sheenColorMap',
+    ];
+    this.scene.traverse((obj) => {
+      const m = obj as THREE.Mesh;
+      if (!m.isMesh) return;
+      const mats = Array.isArray(m.material) ? m.material : [m.material];
+      for (const mat of mats) {
+        const rec = mat as unknown as Record<string, unknown>;
+        for (const k of slots) {
+          const t = rec[k] as THREE.Texture | null | undefined;
+          if (t && t.isTexture && t.image && !this.texQueued.has(t)) {
+            this.texQueued.add(t);
+            this.texQueue.push(t);
+          }
+        }
+      }
+    });
+  }
+
+  /** Uploads up to `max` queued textures to the GPU. */
+  private pumpTextureQueue(max: number) {
+    while (max-- > 0 && this.texQueue.length > 0) {
+      const t = this.texQueue.pop()!;
+      try {
+        this.renderer.initTexture(t);
+      } catch {
+        // ignore: the texture uploads lazily on first draw instead
+      }
+    }
+  }
+
+  /** True when the shadow map is re-rendered on the given frame number (pure: no side effects). */
+  private shadowRefreshDue(frame: number): boolean {
+    if (this.isSoftwareGl || !this.renderer.shadowMap.enabled) return false;
+    // Mobile GPUs refresh the shadow atlas only every 8 frames. Desktop keeps the more responsive 4-frame
+    // cadence and movement-triggered updates.
+    const mobileRefresh = this.isMobile && (frame & 7) === 0;
+    const desktopRefresh =
+      !this.isMobile &&
+      (this.shadowsDirty ||
+        this.playerPos.distanceToSquared(this.lastShadowPos) > 0.04 ||
+        this._boatPos2D.distanceToSquared(this.lastShadowBoat) > 0.0004 ||
+        (frame & 3) === 0);
+    const initialRefresh = frame === 1 && this.shadowsDirty;
+    return mobileRefresh || desktopRefresh || initialRefresh;
+  }
+
   private renderScene() {
     // IBL is the biggest ambient term: dim it outdoors for contrasty shadow sides, full strength indoors
     this.scene.environmentIntensity = this.inShop || this.inHouse || this.inspectFish ? 1 : 0.6;
     this.frameNo++;
-    if (!this.isSoftwareGl && this.renderer.shadowMap.enabled) {
+    if (this.shadowRefreshDue(this.frameNo)) {
       // shadowMap.autoUpdate is false: the shadow map is re-rendered only on demand
-      // Phones: the shadow map is re-rendered once per 4 frames at most (plus on explicit invalidation);
-      // desktop additionally refreshes as soon as the player / boat has moved.
-      const moved =
-        !this.isMobile &&
-        (this.playerPos.distanceToSquared(this.lastShadowPos) > 0.04 ||
-          this._boatPos2D.distanceToSquared(this.lastShadowBoat) > 0.0004);
-      if (this.shadowsDirty || moved || (this.frameNo & 3) === 0) {
-        this.renderer.shadowMap.needsUpdate = true;
-        this.shadowsDirty = false;
-        this.lastShadowPos.copy(this.playerPos);
-        this.lastShadowBoat.copy(this._boatPos2D);
-        this.lastShadowClock = this.t;
-      }
+      this.renderer.shadowMap.needsUpdate = true;
+      this.shadowsDirty = false;
+      this.lastShadowPos.copy(this.playerPos);
+      this.lastShadowBoat.copy(this._boatPos2D);
+      this.lastShadowClock = this.t;
     }
     if (this.isComposerActive() && this.composer) {
       this.composer.render();
@@ -5240,20 +5848,59 @@ export class FishingEngine {
    */
   private onFrame = (ts: number) => {
     if (this.disposed) return;
+    this.sampleVsync(ts);
     const limit = this.save.fpsLimit;
     if (limit > 0) {
-      const interval = 1000 / limit;
-      const elapsed = ts - this.lastFrameTs;
-      if (elapsed < interval - 1) {
-        this.frameId = requestAnimationFrame(this.onFrame);
-        return;
+      if (this.vsyncMs > 0) {
+        // Pace on whole vsyncs: draw every N-th refresh. Timer-style pacing (e.g. 60 FPS on a 90 Hz panel) gives
+        // uneven 22 / 11 ms frames = visible judder. When the cap is not a clean divisor of the refresh rate the
+        // game simply runs at the display rate (90 Hz + cap 60 -> 90 FPS) instead of stuttering.
+        const hz = 1000 / this.vsyncMs;
+        const div = Math.max(1, Math.floor(hz / limit + 0.15));
+        const vsyncs = Math.round((ts - this.lastFrameTs) / this.vsyncMs);
+        if (vsyncs < div) {
+          this.frameId = requestAnimationFrame(this.onFrame);
+          return;
+        }
+        this.lastFrameTs = ts;
+      } else {
+        const interval = 1000 / limit;
+        const elapsed = ts - this.lastFrameTs;
+        if (elapsed < interval - 1) {
+          this.frameId = requestAnimationFrame(this.onFrame);
+          return;
+        }
+        this.lastFrameTs = elapsed > interval * 4 ? ts : ts - (elapsed % interval); // long stall: resync instead of bursting
       }
-      this.lastFrameTs = elapsed > interval * 4 ? ts : ts - (elapsed % interval); // long stall: resync instead of bursting
     } else {
       this.lastFrameTs = ts;
     }
-    this.tick();
+    this.tick(ts);
   };
+
+  /** Measures the display refresh interval from rAF deltas (25th percentile of the last 30, snapped to a known rate). */
+  private sampleVsync(ts: number) {
+    const prev = this.vsyncPrevTs;
+    this.vsyncPrevTs = ts;
+    if (prev <= 0) return;
+    const d = ts - prev;
+    if (d < 3 || d > 40) return; // hidden tab / long stall: not a vsync interval
+    this.vsyncRing[this.vsyncCount % 30] = d;
+    this.vsyncCount++;
+    if (this.vsyncCount < 30 || this.vsyncCount % 30 !== 0) return;
+    const sorted = this.vsyncScratch;
+    sorted.set(this.vsyncRing);
+    sorted.sort();
+    // missed vsyncs only make an interval longer, never shorter -> a low percentile is the real refresh interval
+    let hz = 1000 / sorted[7];
+    for (const r of FishingEngine.REFRESH_RATES) {
+      if (Math.abs(hz - r) / r < 0.06) {
+        hz = r;
+        break;
+      }
+    }
+    this.vsyncMs = 1000 / hz;
+  }
 
   public setFpsLimit(limit: FpsLimit) {
     const next = sanitizeFpsLimit(limit, this.save.fpsLimit);
@@ -5288,9 +5935,10 @@ export class FishingEngine {
     }
   }
 
-  private tick() {
+  private tick(ts?: number) {
     if (this.disposed) return;
-    const now = performance.now();
+    // the rAF timestamp is vsync-aligned: steadier dt (smoother motion) than performance.now() inside the callback
+    const now = ts ?? performance.now();
     const rawDtSec = Math.max(0.001, (now - this.lastPerf) / 1000);
     const dt = Math.min(0.05, rawDtSec);
     this.lastPerf = now;
@@ -5304,8 +5952,16 @@ export class FishingEngine {
       this.renderer.info.reset();
     }
 
-    this.renderWaterReflection(false); // planar mirror pass, rendered every 2nd frame only
+    // Heavy periodic jobs never share a frame: the mirror pass waits one frame when the shadow map is refreshed now,
+    // and a staged GI step only runs on frames with neither of the two.
+    const shadowBusy = this.shadowRefreshDue(this.frameNo + 1);
+    const mirrored = this.renderWaterReflection(false, shadowBusy); // planar mirror pass, throttled
+    this.advanceGiCapture(mirrored || shadowBusy);
     this.renderScene();
+    // Texture uploads can cause periodic GPU/driver stalls on Android. Keep them to one small
+    // upload per idle frame, and never combine them with a shadow, mirror or GI capture.
+    if (this.texQueue.length > 0 && !this.isMobile) this.pumpTextureQueue(2);
+    else if (this.texQueue.length > 0 && !shadowBusy && !mirrored && this.giStage < 0 && (!this.isMobile || this.frameNo % 3 === 0)) this.pumpTextureQueue(1);
 
     if (measureGpu) {
       this.dispDrawCalls = this.renderer.info.render.calls;
@@ -5747,7 +6403,9 @@ export class FishingEngine {
     this.skyDome.visible = true;
     this.skyUniforms.uTime.value = this.t;
     this.skyUniforms.uWindDir.value = this.windDir;
-    this.skyUniforms.uDetail.value = profile.waterDetail;
+    // Keep cloud octave detail consistent across desktop/mobile. The previous 0.65 cap
+    // truncated FBM to two octaves and made mobile clouds look blocky/low-poly.
+    this.skyUniforms.uDetail.value = Math.max(0.72, profile.waterDetail);
     this.skyUniforms.sunDir.value.copy(this._sunDir);
     this.skyUniforms.moonDir.value.copy(this._moonDir);
     this.skyUniforms.nightAmt.value = night;
@@ -5782,48 +6440,21 @@ export class FishingEngine {
     const envForced = this.lastPmremElev === -99;
     if (
       !this.isSoftwareGl &&
+      this.giStage < 0 &&
       (envForced || this.t - this.lastPmremT >= 3) &&
       Math.abs(day - this.lastPmremElev) > envStep
     ) {
-      const prevPlayerVis = this.playerRig.group.visible;
-      const prevRodVis = this.rodRig.pivot.visible;
-      const prevAimVis = this.aimRing.visible;
-      const prevRainVis = this.rainPoints.visible;
-      const prevSnowVis = this.snowPoints.visible;
-      const prevDustVis = this.dustMotes.visible;
-      const prevWaterRt = this.water.material.uniforms.uRtEnabled.value;
-
-      this.playerRig.group.visible = false;
-      this.rodRig.pivot.visible = false;
-      this.aimRing.visible = false;
-      this.rainPoints.visible = false;
-      this.snowPoints.visible = false;
-      this.dustMotes.visible = false;
-      this.water.material.uniforms.uRtEnabled.value = 0;
-
       this.giCubeCam.position.set(this.playerPos.x, 2.2, Math.min(2.0, this.playerPos.z - 2.5));
-      this.giCubeCam.update(this.renderer, this.scene);
-
-      this.playerRig.group.visible = prevPlayerVis;
-      this.rodRig.pivot.visible = prevRodVis;
-      this.aimRing.visible = prevAimVis;
-      this.rainPoints.visible = prevRainVis;
-      this.snowPoints.visible = prevSnowVis;
-      this.dustMotes.visible = prevDustVis;
-      this.water.material.uniforms.uRtEnabled.value = prevWaterRt;
-
-      const nextRT = this.pmremGen.fromCubemap(this.giCubeRT.texture);
-      const nextEnv = nextRT.texture;
-      this.scene.environment = nextEnv; // swap first, then free the old target
-      this.dynamicEnvRT?.dispose();
-      this.dynamicEnvRT = nextRT;
-      this.dynamicEnvTex = nextEnv;
-
-      void LightProbeGenerator.fromCubeRenderTarget(this.renderer, this.giCubeRT).then((probe) => {
-        if (!this.disposed) this.giProbe.sh.copy(probe.sh);
-      });
       this.lastPmremElev = day;
       this.lastPmremT = this.t;
+      if (envForced && !this.isMobile) {
+        // Desktop can afford the initial synchronous capture without a visible hitch.
+        for (let f = 0; f < 6; f++) this.renderGiFace(f);
+        this.finishGiCapture();
+      } else {
+        // Mobile spreads even the first capture over multiple frames to avoid a startup hitch.
+        this.giStage = 0;
+      }
     }
 
     // Volumetric sun-tracking god rays (screen-space GodRaysEffect + sky cones)
@@ -5838,7 +6469,7 @@ export class FishingEngine {
       storm === 0;
     this.godRaySunMesh.visible = godRaysWant;
     if (this.godRaysPass) {
-      const wantPass = this.isComposerActive() && godRaysWant;
+      const wantPass = false; // Keep the post-process GodRays pass disabled; the per-frame update must not re-enable it.
       if (this.godRaysPass.enabled !== wantPass) {
         this.godRaysPass.enabled = wantPass;
         this.syncComposerPasses();

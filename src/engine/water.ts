@@ -19,7 +19,8 @@ export interface WaterSystem {
     mainCam: THREE.PerspectiveCamera,
     hideOnReflect: THREE.Object3D[],
     force?: boolean,
-    isCameraRotating?: boolean
+    isCameraRotating?: boolean,
+    deferWhenBusy?: boolean
   ) => boolean;
   /** 0 = basic glints only, 1 = sky reflection, 2 = real planar reflection */
   setReflectionMode: (mode: 0 | 1 | 2) => void;
@@ -89,6 +90,7 @@ export function createWaterSystem(
   let reflRes = 256;
   let reflFrame = 0;
   let forceNext = true;
+  let deferred = false;
   const reflectionRT = new THREE.WebGLRenderTarget(reflRes, reflRes, {
     minFilter: THREE.LinearFilter,
     magFilter: THREE.LinearFilter,
@@ -527,12 +529,20 @@ export function createWaterSystem(
     mainCam: THREE.PerspectiveCamera,
     hideOnReflect: THREE.Object3D[],
     force = false,
-    isCameraRotating = false
+    isCameraRotating = false,
+    deferWhenBusy = false
   ): boolean {
     // Throttled planar update: every 3rd frame (every 4th while the camera rotates) to slash mobile fill/draw cost
     reflFrame++;
     const interval = isCameraRotating ? 4 : 3;
-    if (!force && !forceNext && reflFrame % interval !== 0) return false;
+    const periodic = reflFrame % interval === 0;
+    if (!force && !forceNext && !deferred && !periodic) return false;
+    // another heavy job (shadow-map refresh) owns this frame: slide the mirror pass by one frame, never twice
+    if (!force && !forceNext && !deferred && deferWhenBusy) {
+      deferred = true;
+      return false;
+    }
+    deferred = false;
     forceNext = false;
 
     mainCam.updateMatrixWorld();

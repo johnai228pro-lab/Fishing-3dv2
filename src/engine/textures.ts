@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { FishSpecies } from '../game/types';
+import { isMobileDevice } from '../game/rules';
 
 export type PhRole = 'wood' | 'rock' | 'sand' | 'ground' | 'snow';
 /** Which Poly Haven family a procedural fallback texture stands in for (tracked by its albedo map). */
@@ -1209,6 +1210,29 @@ export function enableEonDiffuse<T extends THREE.MeshPhysicalMaterial>(
   diffuseRoughness = 0.85
 ): T {
   mat.diffuseRoughness = THREE.MathUtils.clamp(diffuseRoughness, 0, 1);
+  // Phones / tablets: world materials (terrain, banks, beach, wood, rock, grass, trees) cover most of the screen, and
+  // MeshPhysicalMaterial + EON diffuse costs roughly twice the fragment ALU of MeshStandardMaterial (what v5 used).
+  // When no physical-only feature (sheen, clearcoat, transmission, ...) is in use, swap to the lighter class.
+  // The difference is a barely visible Oren-Nayar vs Lambert falloff on rough surfaces.
+  if (isMobileDevice()) {
+    const m = mat as THREE.MeshPhysicalMaterial;
+    const usesPhysical =
+      m.sheen > 0 ||
+      m.clearcoat > 0 ||
+      m.transmission > 0 ||
+      m.iridescence > 0 ||
+      m.anisotropy > 0 ||
+      m.dispersion > 0;
+    if (!usesPhysical) {
+      const std = new THREE.MeshStandardMaterial();
+      std.copy(mat as unknown as THREE.MeshStandardMaterial);
+      std.name = mat.name;
+      std.userData = mat.userData;
+      (std as unknown as THREE.MeshPhysicalMaterial).diffuseRoughness = m.diffuseRoughness; // kept so later writes stay harmless
+      mat.dispose();
+      return std as unknown as T;
+    }
+  }
   return mat;
 }
 

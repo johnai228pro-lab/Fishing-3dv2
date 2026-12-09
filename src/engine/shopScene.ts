@@ -191,8 +191,8 @@ export function createShopEnvironment(
   const bulbGlassMat = new THREE.MeshPhysicalMaterial({
     color: 0xfff8ec,
     transparent: true,
-    opacity: isSoftwareGl ? 0.35 : 1.0,
-    transmission: isSoftwareGl ? 0 : 0.86,
+    opacity: 0.35, // cheap translucent glass: real transmission re-renders the whole scene
+    transmission: 0,
     ior: 1.5,
     thickness: 0.14,
     roughness: 0.06,
@@ -397,8 +397,8 @@ export function createShopEnvironment(
     new THREE.MeshPhysicalMaterial({
       color: 0x5ae4ff,
       transparent: true,
-      opacity: isSoftwareGl ? 0.32 : 1.0,
-      transmission: isSoftwareGl ? 0 : 0.84,
+      opacity: 0.32, // cheap translucent glass: real transmission re-renders the whole scene
+      transmission: 0,
       ior: 1.5,
       thickness: 0.24,
       roughness: 0.05,
@@ -935,8 +935,8 @@ export function createShopEnvironment(
   const lensGlassMat = new THREE.MeshPhysicalMaterial({
     color: 0xdff6ff,
     transparent: true,
-    opacity: isSoftwareGl ? 0.34 : 1.0,
-    transmission: isSoftwareGl ? 0 : 0.84,
+    opacity: 0.34, // cheap translucent glass: real transmission re-renders the whole scene
+    transmission: 0,
     ior: 1.5,
     thickness: 0.04,
     roughness: 0.05,
@@ -1132,8 +1132,8 @@ export function createShopEnvironment(
           new THREE.MeshPhysicalMaterial({
             color: 0xd8f2ff,
             transparent: true,
-            opacity: isSoftwareGl ? 0.36 : 1.0,
-            transmission: isSoftwareGl ? 0 : 0.85,
+            opacity: 0.36, // cheap translucent glass: real transmission re-renders the whole scene
+            transmission: 0,
             ior: 1.5,
             thickness: 0.18,
             roughness: 0.05,
@@ -1241,6 +1241,13 @@ export function createShopEnvironment(
     spotLight.castShadow = shopActive && !isSoftwareGl;
     fireLight.intensity = shopActive ? 3.2 * ptMul : 0;
     fridgeLight.intensity = shopActive ? 2.4 * ptMul : 0;
+    // A light with intensity 0 is still evaluated by every fragment shader in the scene: switch the whole shop rig
+    // off (visible = false) while the player is outdoors. This also speeds up the lake scene.
+    mainLight.visible = shopActive;
+    keeperFill.visible = shopActive;
+    spotLight.visible = shopActive;
+    fireLight.visible = shopActive;
+    fridgeLight.visible = shopActive;
   }
 
   // Enable interior shadow casting/receiving on counter, Arthur, shelves & props (outer shell excluded from castShadow)
@@ -1307,6 +1314,7 @@ export function createShopEnvironment(
     }
   }
 
+  syncLights();
   setSeason(1);
   setDisplayItem('rod', 1);
 
