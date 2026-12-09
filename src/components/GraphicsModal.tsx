@@ -39,9 +39,9 @@ const MODES: Array<{ id: GraphicsPreset; label: string; desc: string }> = [
 const QUALITIES: Array<{ id: GfxQuality; label: string; desc: string }> = [
   { id: 'low', label: 'Низкая', desc: '0.85x · тени 512 · без AO · макс. FPS' },
   { id: 'medium', label: 'Средняя', desc: '1.0x моб / 1.15x · отражения 256 · FXAA' },
-  { id: 'high', label: 'Высокая', desc: '1.25x · тени 2048 · контактные тени' },
-  { id: 'ultra', label: 'Ультра', desc: '1.2x моб / 1.5x · N8AO · FXAA · отражения 512' },
-  { id: 'max', label: 'Максимум', desc: '1.65x · N8AO · SMAA · отражения 768' },
+  { id: 'high', label: 'Высокая', desc: '1.2x · тени 2048 · контактные тени' },
+  { id: 'ultra', label: 'Ультра', desc: '1.2x · N8AO · FXAA · отражения 512' },
+  { id: 'max', label: 'Максимум', desc: '1.2x · N8AO · SMAA · отражения 768' },
   { id: 'custom', label: 'Своя', desc: 'Ваши ползунки ниже' },
 ];
 
@@ -325,7 +325,7 @@ export const GraphicsModal: React.FC<GraphicsModalProps> = ({
                 testId="gfx-render-scale"
                 value={g.renderScale}
                 min={0.7}
-                max={1.75}
+                max={1.2}
                 step={0.05}
                 format={(v) => `${v.toFixed(2)}x`}
                 onChange={(v) => onChangeGfx({ renderScale: v })}
@@ -337,6 +337,16 @@ export const GraphicsModal: React.FC<GraphicsModalProps> = ({
                 options={AA_OPTIONS}
                 cols="grid-cols-3"
                 onChange={(v) => onChangeGfx({ aa: v })}
+              />
+              <SliderRow
+                label="Резкость"
+                testId="gfx-sharpness"
+                value={g.sharpness}
+                min={0}
+                max={1}
+                step={0.05}
+                format={(v) => (v < 0.01 ? 'Выкл' : `${Math.round(v * 100)}%`)}
+                onChange={(v) => onChangeGfx({ sharpness: v })}
               />
               <SliderRow
                 label="Интенсивность свечения (Bloom)"
